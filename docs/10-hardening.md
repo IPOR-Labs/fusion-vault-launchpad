@@ -28,7 +28,7 @@ The human acknowledges having read this page by setting `signoff.hardening_ack: 
 | Move fee recipients | `fees.recipients[]`, re-run `07_fees` | works today |
 | Set market limits | `market_limits[]` | works today |
 | Whitelist changes | `whitelist.initial_accounts[]`, re-run `10_whitelist` (add only) | works today; removal is manual |
-| Verify the result | `--verify-only` reads every role holder and delay back from the access manager | works today |
+| Verify the result | `--verify-only` replays `RoleGranted` / `RoleRevoked` since the clone block and lists every holder and execution delay. It fails if the deployer holds a role the strategy does not grant them, or a holder is not in the strategy. A `roles.grants` entry whose account is the deployer is reported as renounced only when that log has a `RoleRevoked` for the pair. It also runs `check_fuses` against the chain's FuseWhitelist | works today |
 | **Renounce the deployer's roles** | not a pipeline step yet; `OWNER_ROLE` renounce is the last hardening action and must come after the multisig confirmed it holds OWNER | manual (`app.ipor.io` or `cast send` on the access manager) |
 | Revoke a role, remove a whitelisted account, open the whitelist, enable transfers | one-way or destructive; deliberately outside the pipeline | manual, owner-signed |
 

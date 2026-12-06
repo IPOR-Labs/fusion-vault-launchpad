@@ -9,7 +9,7 @@ Steps run in this order. The **index** is what `--from-step` and `--only-step` t
 | Idx | Step | What it does | Signer needs |
 |---|---|---|---|
 | 0 | `00_dry_run_report` | prints the plan header | — |
-| 1 | `01_clone` | `FusionFactory.clone(...)` → vault, access manager, fee/rewards/withdraw/context/price managers. Previews the deterministic addresses via `eth_call` first. | gas |
+| 1 | `01_clone` | `FusionFactory.clone(...)` → vault, access manager, fee/rewards/withdraw/context/price managers. Previews the deterministic addresses via `eth_call` first. When `vault.expected_dao_fee_package` is set, calls `cloneWithExpectedFees` instead and reverts if that package differs; a factory without the function fails before sending. | gas |
 | 2 | `01b_bootstrap_roles` | grants the **deployer** every role listed in `roles.grants` so one signer can run the pipeline | OWNER (from clone) |
 | 3 | `01c_total_supply_cap` | sets the cap from `total_supply_cap_underlying` using the vault's own `decimals()` | ATOMIST |
 | 4 | `02_add_fuses` | `addFuses` for every `fuses[].name`, gated on the on-chain `FuseWhitelist` | FUSE_MANAGER |
@@ -23,8 +23,9 @@ Steps run in this order. The **index** is what `--from-step` and `--only-step` t
 | 12 | `08_instant_withdrawal` | `configureInstantWithdrawalFuses` in queue order | CONFIG_INSTANT_WITHDRAWAL_FUSES |
 | 13 | `09_pre_hooks` | `setPreHookImplementations` | PRE_HOOKS_MANAGER |
 | 14 | `10_whitelist` | grants `WHITELIST_ROLE` to `whitelist.initial_accounts` | ATOMIST |
-| 15 | `11_roles` | grants every `roles.grants[]` account | role admins |
+| 15 | `11_roles` | Mode B: grants every `roles.grants[]` account. Mode A: sends nothing; the handoff owns those grants | role admins |
 | 16 | `12_transferability` | `enableTransferShares()` if enabled at launch: irreversible | ATOMIST |
+| 17 | `13_mode_a_handoff` | Mode A only. One AccessManager `multicall`: floors, then final grants with their delays, then the deployer renounces every role it holds, `OWNER_ROLE` last. Refuses, before any transaction, unless the appointed owner has an `OWNER_ROLE` grant, if any grant the handoff sends names the deployer (`WHITELIST_ROLE` is granted in step 10 and renounced here, so it may name the deployer), or if `GUARDIAN_ROLE` has a non-zero floor or grant delay. A rerun after success sends nothing. | OWNER (the deployer, until this step) |
 
 After the last step a broadcast runs the verification report (§6) and prints the deployed addresses. With `--rehearse` on a local fork it then runs the rehearsal stage (§4b): the vault is used, not only read.
 
@@ -186,7 +187,7 @@ DEPLOYER_ADDRESS=0xYourDeployer python -m deploy strategies/<name>.json --broadc
 6. The page returns the hash; the pipeline waits for the receipt, records state and moves on. Rejecting in the wallet or pressing *Reject* on the page sends nothing and does not stop the run: the transaction keeps waiting and *Sign* asks the wallet again. Stop the run with Ctrl+C in the terminal; re-running the same command resumes, and steps finished by an earlier run appear as *signed earlier*.
 7. After the last step the page shows the verification report and the deployed contracts, and keeps serving for `--signer-linger` minutes (default 30) so the record stays browsable. *Close signing session* stops it.
 
-**Roles.** The base setup (step `01b`) gives the deployer ATOMIST and FUSE_MANAGER, plus a role only when a configured step needs it: PRICE_ORACLE_MIDDLEWARE_MANAGER for price feeds, CONFIG_INSTANT_WITHDRAWAL_FUSES for an instant-withdrawal order, PRE_HOOKS_MANAGER for pre-hooks (`deploy/role_plan.py`). In the final roles step (`11`), OWNER, ATOMIST and FUSE_MANAGER grants are required; every other grant is optional and has a **Skip** button on the page (mark a grant `"required": true` in `roles.grants` to make it mandatory). Skipped grants are recorded in the state file and reported by the verification as missing, not failed. The alpha roles (ALPHA, UPDATE_MARKETS_BALANCES, UPDATE_REWARDS_BALANCE, CLAIM_REWARDS, TRANSFER_REWARDS) are not granted by the base run at all; once the alpha exists, grant the ones listed in `roles.grants` with `python -m deploy <strategy> --broadcast --signer browser --assign-alpha` (`make assign-alpha`), which runs only that grant step on the deployed vault.
+**Roles.** The base setup (step `01b`) gives the deployer ATOMIST and FUSE_MANAGER, plus a role only when a configured step needs it: PRICE_ORACLE_MIDDLEWARE_MANAGER for price feeds, CONFIG_INSTANT_WITHDRAWAL_FUSES for an instant-withdrawal order, PRE_HOOKS_MANAGER for pre-hooks (`deploy/role_plan.py`). In the final roles step (`11`), OWNER, ATOMIST and FUSE_MANAGER grants are required; every other grant is optional and has a **Skip** button on the page (mark a grant `"required": true` in `roles.grants` to make it mandatory). Skipped grants are recorded in the state file and reported by the verification as missing, not failed. The alpha roles (ALPHA, UPDATE_MARKETS_BALANCES, UPDATE_REWARDS_BALANCE, CLAIM_REWARDS, TRANSFER_REWARDS) are not granted by the base run at all; once the alpha exists, grant the ones listed in `roles.grants` with `python -m deploy <strategy> --broadcast --signer browser --assign-alpha` (`make assign-alpha`), which runs only that grant step on the deployed vault. That path is Mode B only. In Mode A the handoff renounces ATOMIST, which admins those roles, so `--assign-alpha` is refused before any transaction; the alpha grants have to be in `roles.grants` at handoff, and a later grant is signed by the new ATOMIST holder.
 
 **On a fork.** The page works against an anvil fork too, which is the way to rehearse the signing itself. Point the wallet's network at the fork first (Rabby: More → Modify RPC URL; MetaMask: Networks → Edit → add the RPC URL); the page shows the fork's URL and reminds you. A fork has the live chain's id, so the chain id cannot show where the wallet sends. The pipeline therefore funds a random marker account on the fork only, and the page reads its balance through the wallet's RPC when you connect and again before every signature: a wallet still on the live RPC is refused and nothing reaches it. Fund the deployer on the fork with `cast rpc anvil_setBalance <deployer> 0x56BC75E2D63100000 --rpc-url <fork>`. The rehearsal stage (`--rehearse`) still runs with `--signer impersonate` or the fork key: it impersonates accounts and moves time, which a wallet cannot do.
 
@@ -233,9 +234,11 @@ Keep campaign files next to the strategies they reference (outside this reposito
 | Check | Fail means |
 |---|---|
 | underlying matches | wrong vault |
-| fuses: declared ⊆ on-chain; standard factory fuses recognised; anything else warned | a declared fuse missing, or an unexpected fuse present |
+| fuses: declared ⊆ on-chain; standard factory fuses recognised; anything else warned | a declared fuse missing. An unexpected fuse warns here; the `check_fuses` row below fails it |
+| **`check_fuses`**: every on-chain fuse (action and balance) active on the chain's FuseWhitelist, and the declared set matches `getFuses()` | a declared fuse missing, an extra fuse (not declared, not a standard factory fuse), or a fuse that is not active on the whitelist, including a deprecated whitelisted fuse. The factory-planted request-fee balance fuse `0x1Da8ba6A01084bb9446C40A548d038a6eF87526F` warns instead: it has no whitelist entry and no deploy step clears it |
+| **deployer holds no role**: every holder and execution delay, replayed from `RoleGranted` / `RoleRevoked` since the clone block. The deployer is the address `01_clone` recorded (`owner_model.deployer`), not the keyless `--verify-only` signer | the deployer still holds a role the strategy does not grant them, or any other holder is not a strategy grant, a vault contract, or the IPOR DAO in its DAO role. A trial posture that grants the deployer its roles still passes; whitelist depositors are noted, not failed |
 | withdraw window | mismatch (instant-only = expected factory default) |
-| every `roles.grants` present | a grant failed or RPC lag |
+| every `roles.grants` present | a grant failed or RPC lag. Under Mode A, a grant whose account is the deployer is reported as renounced by the handoff only when `RoleRevoked` shows that revoke; a missing grant with no revoke stays skipped |
 | **every `price_feeds` asset returns a price from the vault's own oracle** | **the vault is broken** (deposits, withdrawals and accounting revert) |
 | **every derived dependency-graph edge present on-chain** | accounting does not cascade to the idle balance |
 | **every `callback_handlers[]` entry registered, read from vault storage** | the first flash loan reverts `HandlerNotFound()` |
@@ -243,7 +246,7 @@ Keep campaign files next to the strategies they reference (outside this reposito
 | substrate sets: expected ⊆ on-chain, every word canonical for typed encodings | the fuse ignores the word; the venue is dead |
 | total supply cap in underlying terms | cap off by the decimals offset |
 
-The three bold rows are the **critical hazards**. They are read from the vault's own contracts, never from the shared middleware or the JSON. The rehearsal stage (§4b) adds the behavioural checks: deposit credited, every fuse executed, no double accounting, withdrawal paid.
+The price, dependency-graph and callback rows, plus `check_fuses` and the deployer row, are the **critical hazards**. The price, dependency-graph and callback rows are read from the vault's own contracts, never from the shared middleware or the JSON. `check_fuses` calls the SDK against the chain's FuseWhitelist and fails closed when that read fails. The deployer row is the handoff gate: it passes once the grants name the accounts that should hold the roles and the deployer has renounced anything the strategy does not name them for. The rehearsal stage (§4b) adds the behavioural checks: deposit credited, every fuse executed, no double accounting, withdrawal paid.
 
 ## 7. Recovery and re-runs
 
@@ -255,3 +258,28 @@ The three bold rows are the **critical hazards**. They are read from the vault's
 | Someone changed configuration by hand on-chain | update the JSON to match, then reconcile the state file's `config_hash` (`deploy/state.py::hash_config`) instead of discarding state |
 | Need to redo one step | `--only-step N --broadcast …` |
 | Wrong chain by accident | the chain-id guard stops it; fix `RPC_URL` |
+
+## 7a. What a failed `01_clone` step tells you
+
+The clone is the one step that creates the vault, so its error message is written to say exactly whether a transaction reached the chain. Read the message, do not guess:
+
+| Message contains | What happened | What to do |
+|---|---|---|
+| `Nothing was sent.` | The preview `eth_call` (or the v11 selector check) reverted before anything was signed. No transaction exists. | Fix the cause (usually `vault.expected_dao_fee_package` not matching the on-chain package, or a pre-v11 factory) and re-run. Nothing to reconcile. |
+| `It would revert, not sent.` | The preview passed but the gas estimate inside `send()` reverted — the DAO package changed between preview and inclusion. No transaction was posted; the signer's nonce is unchanged. | Re-read the package and re-run. Nothing to reconcile. |
+| `reverted on chain. State was not updated.` | A transaction landed and reverted. The vault was not created; the nonce advanced. | Fix the cause and re-run; the state file holds no clone, so the re-run clones afresh. |
+| `its outcome is unknown … before rerunning` | The transaction was posted but its receipt never confirmed (a timeout or a dropped connection). It **may still land**. Nothing was recorded. | Look up the printed tx hash (or the signer's nonce) on-chain **before** re-running, so a resend cannot create a second vault. |
+| `receipt could not be decoded … nothing was recorded` | The clone landed but its receipt did not parse into a `FusionInstance`. The vault may exist. | Look up the transaction, record the real addresses by hand, and reconcile the state file before re-running. |
+| `the mined clone receipt holds different addresses than the preview … do not re-clone` | The clone landed with addresses that differ from the preview. The **mined** addresses were recorded, so a resume skips the clone. | Reconcile the difference out of band; never re-clone. |
+
+The addresses recorded in `.deploy-state/<name>.json` always come from the mined receipt, never from the preview, so a resume can never re-clone a vault that already exists.
+
+These outcomes are covered by a dedicated mainnet-fork regression suite under `fork_tests/`, which is excluded from the default `pytest` run. It needs anvil and an archive RPC (never commit the URL):
+
+```bash
+RUN_FORK_TESTS=1 ETH_RPC_URL=<mainnet archive RPC> \
+    python -m pytest fork_tests/ -q
+```
+
+The shared anvil harness lives in `fork_tests/conftest.py`: one fork per module pinned to a known FusionFactory v11 block, plus an `anvil_fork` factory for a different block or chain.
+

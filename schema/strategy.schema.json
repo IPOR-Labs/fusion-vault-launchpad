@@ -123,6 +123,36 @@
           "type": "integer",
           "minimum": 0
         },
+        "expected_dao_fee_package": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "required": [
+            "management_fee",
+            "performance_fee",
+            "fee_recipient"
+          ],
+          "description": "When set, 01_clone calls FusionFactory.cloneWithExpectedFees and reverts unless the package at dao_fee_package_index equals these values. Factory units (10000 = 100%). Omit or null to use plain clone. Requires a factory whose implementation exposes selector 0xbd90823e (FusionFactory v11).",
+          "properties": {
+            "management_fee": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "DAO management fee in factory units (10000 = 100%)."
+            },
+            "performance_fee": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "DAO performance fee in factory units (10000 = 100%)."
+            },
+            "fee_recipient": {
+              "type": "string",
+              "pattern": "^0x[a-fA-F0-9]{40}$",
+              "description": "DAO fee recipient. Must not be the zero address."
+            }
+          }
+        },
         "initial_owner_override": {
           "type": [
             "string",
@@ -150,6 +180,44 @@
         "execution_delay_seconds": {
           "type": "integer",
           "minimum": 0
+        },
+        "minimal_execution_delays": {
+          "type": "array",
+          "description": "Mode A handoff floors (PlasmaVault.setMinimalExecutionDelaysForRoles, sent through AccessManager.execute inside the handoff multicall). A grant whose execution delay is below its floor is refused before any transaction. Omit a role, or set 0, when its grant delay is 0. Do not floor GUARDIAN_ROLE, ALPHA_ROLE, WHITELIST_ROLE or UPDATE_MARKETS_BALANCES_ROLE: a non-zero GUARDIAN_ROLE floor is refused because it bricks the emergency pause (a delayed guardian cannot updateTargetClosed).",
+          "items": {
+            "type": "object",
+            "required": ["role", "delay_seconds"],
+            "properties": {
+              "role": {
+                "type": "string",
+                "enum": [
+                  "ADMIN_ROLE",
+                  "OWNER_ROLE",
+                  "GUARDIAN_ROLE",
+                  "IPOR_DAO_ROLE",
+                  "ATOMIST_ROLE",
+                  "ALPHA_ROLE",
+                  "FUSE_MANAGER_ROLE",
+                  "PRE_HOOKS_MANAGER_ROLE",
+                  "TECH_PERFORMANCE_FEE_MANAGER_ROLE",
+                  "TECH_MANAGEMENT_FEE_MANAGER_ROLE",
+                  "CLAIM_REWARDS_ROLE",
+                  "TRANSFER_REWARDS_ROLE",
+                  "WHITELIST_ROLE",
+                  "CONFIG_INSTANT_WITHDRAWAL_FUSES_ROLE",
+                  "WITHDRAW_MANAGER_REQUEST_FEE_ROLE",
+                  "WITHDRAW_MANAGER_WITHDRAW_FEE_ROLE",
+                  "UPDATE_MARKETS_BALANCES_ROLE",
+                  "UPDATE_REWARDS_BALANCE_ROLE",
+                  "PRICE_ORACLE_MIDDLEWARE_MANAGER_ROLE"
+                ]
+              },
+              "delay_seconds": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
         },
         "grants": {
           "type": "array",

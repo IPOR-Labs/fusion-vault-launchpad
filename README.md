@@ -73,7 +73,7 @@ To deploy your own vault:
 | Fresh install from PyPI, unit tests, schema checks, spec lint of both examples | CI on every commit |
 | Dry-run of both examples without key or RPC config | run by a fresh agent from the docs alone |
 | Aave example: full pipeline on a Base fork, verification 10/10, rehearsal 6/6 (deposit, Aave supply, instant withdrawal through the queue) | run on 2026-09-08 with `ipor-fusion` 3.6.3 |
-| Loop example: full pipeline on a Base fork incl. the callback handler, verification 10/10, rehearsal 7/7 (deposit, 2.5x flash-loan loop at −38 bps, unwind, scheduled withdrawal via request → release → redeem) | run on 2026-09-08 with `ipor-fusion` 3.6.3 |
+| Loop example: full pipeline on a Base fork incl. the callback handler. On `ipor-fusion` 4.4.0 (2026-12-05, anvil fork of Base block 66,484,500): verification 12/12, every planned step sent, the 2.5x loop executed, and the scheduled withdrawal paid in full. Rehearsal failed its own 100 bps NAV drift limit (open −394.4 bps, unwind +379.6 bps): the oracle-versus-pool gap on 2.5x equity, not a missing fuse and not `SlippageFail`. A clean fork of the same block, before that pool was used, was −394.1 bps. The 2026-09-08 run on 3.6.3 was verification 10/10, rehearsal 7/7 at −38 bps. | re-run 2026-12-05; log attached to the port PR |
 | Live deployment | by you, with your key, after your own rehearsal and the three sign-offs |
 
 ## Repository map
@@ -94,7 +94,7 @@ docs/              the manual
 
 ## Scope
 
-This repository covers **creating, configuring, verifying and rehearsing** a vault, and it helps the agent **harden** it for production ([`docs/10-hardening.md`](./docs/10-hardening.md): role handover to multisigs, execution delays, fee recipients, market limits; the deployer's renounce and the one-way switches stay manual). Operating the strategy day to day (the "Alpha" that moves funds) and monitoring are outside its scope; pointers are in [`docs/07-resources.md`](./docs/07-resources.md).
+This repository covers **creating, configuring, verifying and rehearsing** a vault, and it helps the agent **harden** it for production ([`docs/10-hardening.md`](./docs/10-hardening.md): role handover to multisigs, execution delays, fee recipients, market limits; in Mode A the deployer's renounce is the last pipeline transaction, in Mode B it stays manual, and the one-way switches stay manual either way). Operating the strategy day to day (the "Alpha" that moves funds) and monitoring are outside its scope; pointers are in [`docs/07-resources.md`](./docs/07-resources.md).
 
 Agent tools read `AGENTS.md` directly; `CLAUDE.md` and `GEMINI.md` exist for the two tools that look for their own file name, and both say one thing: read `AGENTS.md`.
 

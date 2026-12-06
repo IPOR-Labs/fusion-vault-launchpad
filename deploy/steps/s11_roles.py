@@ -13,6 +13,7 @@ from web3 import Web3
 from deploy.browser_signer import SkipRequested
 from deploy.role_helpers import has_role_raw, wait_for_member
 from deploy.role_plan import grant_is_deferred, grant_is_optional
+from deploy.handoff import assign_alpha_problems, mode_a
 from deploy.roles import resolve_role_id
 
 NAME = "11_roles"
@@ -21,10 +22,22 @@ NAME = "11_roles"
 def run(cfg, deploy_ctx, session, instance, state, broadcast):
     # --assign-alpha: a later run that grants only the alpha roles, once the alpha exists
     assign_alpha = bool(getattr(session, "options", {}).get("assign_alpha"))
+    # Mode A renounces ATOMIST in the handoff, and ATOMIST admins ALPHA.
+    # Refusing here is the behaviour: making a later grant succeed would mean
+    # leaving the deployer in control. Alpha grants go out in the handoff.
+    if assign_alpha:
+        refused = assign_alpha_problems(cfg.raw)
+        if refused:
+            raise RuntimeError(refused[0])
     if state.has_step(NAME) and not assign_alpha:
         print(f"[{NAME}] already done — skipping")
         return
-    access = AccessManager(session.ctx, instance["access_manager"])
+    if mode_a(cfg.raw) and not assign_alpha:
+        print(f"[{NAME}] Mode A — final grants are sent by 13_mode_a_handoff, in the same transaction as the renounce")
+        if broadcast:
+            state.record(NAME, tx_hashes=[], notes={"deferred_to": "13_mode_a_handoff"})
+        return
+    access = AccessManager(instance["access_manager"])
     web3 = session.ctx.web3
     am_address = Web3.to_checksum_address(instance["access_manager"])
     default_delay = int(cfg.raw["roles"].get("execution_delay_seconds", 0))
@@ -60,7 +73,7 @@ def run(cfg, deploy_ctx, session, instance, state, broadcast):
         if not broadcast:
             continue
         try:
-            receipt = access.grant_role(role_id, addr, delay).send()
+            receipt = access.grant_role(role_id, addr, delay).send(session.ctx)
         except SkipRequested:
             # only optional grants can be skipped (the signing page refuses the rest)
             rec.skipped, rec.note = True, "skipped by the operator on the signing page"

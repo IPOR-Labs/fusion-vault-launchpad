@@ -82,3 +82,53 @@ def test_flash_loan_fuse_with_callback_handler_ok():
         {"handler": "CallbackHandlerMorpho", "sender": "morpho_blue", "signature": "onMorphoFlashLoan(uint256,bytes)"}
     ]
     _semantic_checks(cfg)
+
+
+def test_expected_dao_fee_package_rejects_zero_recipient():
+    cfg = _base()
+    cfg["vault"]["expected_dao_fee_package"] = {
+        "management_fee": 30,
+        "performance_fee": 200,
+        "fee_recipient": "0x" + "00" * 20,
+    }
+    with pytest.raises(ValueError, match="zero address"):
+        _semantic_checks(cfg)
+
+
+def test_mode_a_without_owner_grant_is_refused_at_load():
+    cfg = _base()
+    cfg["vault"]["deployer_temporary_owner"] = True
+    cfg["vault"]["initial_owner_override"] = "0x1111111111111111111111111111111111111111"
+    cfg["roles"] = {"execution_delay_seconds": 0, "grants": []}
+    with pytest.raises(ValueError, match="OWNER_ROLE"):
+        _semantic_checks(cfg)
+
+
+def test_mode_a_with_owner_grant_and_floor_passes_load():
+    cfg = _base()
+    owner = "0x1111111111111111111111111111111111111111"
+    cfg["vault"]["deployer_temporary_owner"] = True
+    cfg["vault"]["initial_owner_override"] = owner
+    cfg["roles"] = {
+        "execution_delay_seconds": 0,
+        "minimal_execution_delays": [{"role": "OWNER_ROLE", "delay_seconds": 86400}],
+        "grants": [{"role": "OWNER_ROLE", "account": owner, "execution_delay_seconds": 86400}],
+    }
+    _semantic_checks(cfg)
+
+
+def test_mode_a_nonzero_guardian_floor_is_refused_at_load():
+    cfg = _base()
+    owner = "0x1111111111111111111111111111111111111111"
+    cfg["vault"]["deployer_temporary_owner"] = True
+    cfg["vault"]["initial_owner_override"] = owner
+    cfg["roles"] = {
+        "execution_delay_seconds": 0,
+        "minimal_execution_delays": [{"role": "GUARDIAN_ROLE", "delay_seconds": 60}],
+        "grants": [
+            {"role": "OWNER_ROLE", "account": owner, "execution_delay_seconds": 0},
+            {"role": "GUARDIAN_ROLE", "account": owner, "execution_delay_seconds": 60},
+        ],
+    }
+    with pytest.raises(ValueError, match="floor for GUARDIAN_ROLE"):
+        _semantic_checks(cfg)

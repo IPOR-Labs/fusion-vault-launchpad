@@ -1,9 +1,11 @@
 """Rehearsal stage — use the vault on a local fork and prove it works.
 
 Runs after a `--broadcast` against anvil (or on demand with `--rehearse-only`),
-never against a live chain: it impersonates a token holder to fund the deployer,
-grants the deployer the rehearsal roles it lacks (ALPHA, WHITELIST, balance
-updater), deposits, executes every batch the strategy's rehearsal script builds,
+never against a live chain: it impersonates a token holder to fund the deployer
+and grants the rehearsal roles the deployer lacks (ALPHA, WHITELIST, balance
+updater). After a Mode A handoff the deployer no longer holds ATOMIST, so those
+grants are signed by the appointed holder in ``roles.grants``. It then deposits,
+executes every batch the strategy's rehearsal script builds,
 checks the accounting after each one, and withdraws through the configured path
 (instant, or request → release → withdraw for a scheduled vault).
 
@@ -18,7 +20,7 @@ import json
 import time
 from pathlib import Path
 
-from eth_abi import decode as abi_decode
+from eth_abi import decode as abi_decode, encode as abi_encode
 from eth_utils import function_signature_to_4byte_selector
 from web3 import Web3
 
@@ -47,6 +49,84 @@ REHEARSAL_ROLES = ("ALPHA_ROLE", "WHITELIST_ROLE", "UPDATE_MARKETS_BALANCES_ROLE
 
 class RehearsalError(RuntimeError):
     pass
+
+GET_ROLE_ADMIN = function_signature_to_4byte_selector("getRoleAdmin(uint64)")
+HAS_ROLE = function_signature_to_4byte_selector("hasRole(uint64,address)")
+
+
+def _role_admin_id(w3, am_address: str, role_id: int) -> int:
+    raw = w3.eth.call({"to": am_address, "data": GET_ROLE_ADMIN + abi_encode(["uint64"], [role_id])})
+    (admin,) = abi_decode(["uint64"], raw)
+    return int(admin)
+
+
+def _execution_delay(w3, am_address: str, role_id: int, account: str) -> int:
+    raw = w3.eth.call({
+        "to": am_address,
+        "data": HAS_ROLE + abi_encode(["uint64", "address"], [role_id, account]),
+    })
+    member, delay = abi_decode(["bool", "uint32"], raw)
+    if not member:
+        raise RehearsalError(f"{account} does not hold role {role_id} on {am_address}")
+    return int(delay)
+
+
+def _appointed_admin(cfg, w3, am_address: str, admin_id: int) -> str:
+    """The ``roles.grants`` account that holds ``admin_id`` after a Mode A handoff."""
+    named: list[str] = []
+    for grant in cfg.raw.get("roles", {}).get("grants", []):
+        role = grant.get("role")
+        account = grant.get("account")
+        if not isinstance(role, str) or not isinstance(account, str):
+            continue
+        try:
+            rid = resolve_role_id(role)
+        except KeyError:
+            continue
+        if rid != admin_id:
+            continue
+        account = Web3.to_checksum_address(account)
+        named.append(f"{role}:{account}")
+        if has_role_raw(w3, am_address, admin_id, account):
+            return account
+    raise RehearsalError(
+        f"rehearsal needs role {admin_id} to grant roles, and the deployer no longer holds it. "
+        f"roles.grants names {named or 'nobody'} for that role, and none of them hold it on the vault. "
+        "The handoff renounces the deployer; name the account that holds the admin role."
+    )
+
+
+def grant_rehearsal_roles(cfg, session, access, w3, am_address: str, deployer: str) -> list[str]:
+    """Grant the fork-only roles the rehearsal needs, and return the ones just granted.
+
+    Mode B: the deployer still holds the admin role, so the grant is the
+    deployer's own transaction. Mode A: the handoff already renounced that
+    role, so the grant is signed by the appointed holder in ``roles.grants``.
+    A holder whose role has an execution delay schedules the grant, waits out
+    the delay, and then sends it. An immediate ``grantRole`` from a delayed
+    holder reverts ``AccessManagerNotScheduled``.
+    """
+    granted: list[str] = []
+    for role in REHEARSAL_ROLES:
+        rid = resolve_role_id(role)
+        if has_role_raw(w3, am_address, rid, deployer):
+            continue
+        admin_id = _role_admin_id(w3, am_address, rid)
+        call = access.grant_role(rid, deployer, 0)
+        if has_role_raw(w3, am_address, admin_id, deployer):
+            call.send(session.ctx)
+        else:
+            holder = _appointed_admin(cfg, w3, am_address, admin_id)
+            delay = _execution_delay(w3, am_address, admin_id, holder)
+            if delay > 0:
+                scheduled = access.schedule(am_address, call.data, 0)
+                _impersonated_send(w3, holder, am_address, scheduled.data)
+                _advance_time(w3, delay + 1)
+            _impersonated_send(w3, holder, am_address, call.data)
+        if not wait_for_member(w3, am_address, rid, deployer, timeout_s=10, poll_interval_s=0.2):
+            raise RehearsalError(f"rehearsal grant of {role} to {deployer} was not visible after send")
+        granted.append(role)
+    return granted
 
 
 # --- fork plumbing -------------------------------------------------------------------
@@ -107,7 +187,7 @@ class RehearsalEnv:
         self.ctx = session.ctx
         self.w3 = session.ctx.web3
         self.vault_address = Web3.to_checksum_address(instance["plasma_vault"])
-        self.vault = PlasmaVault(self.ctx, self.vault_address)
+        self.vault = PlasmaVault(self.vault_address)
         self.underlying = Web3.to_checksum_address(cfg.raw["vault"]["underlying"])
         self.deposit = deposit
         self.deployer = Web3.to_checksum_address(session.signer)
@@ -119,10 +199,10 @@ class RehearsalEnv:
         return self.deploy_ctx.token(name)
 
     def erc20(self, address: str) -> ERC20:
-        return ERC20(self.ctx, Web3.to_checksum_address(address))
+        return ERC20(Web3.to_checksum_address(address))
 
     def balance_of(self, token: str, account: str | None = None) -> int:
-        return int(self.erc20(token).balance_of(Web3.to_checksum_address(account or self.vault_address)).call())
+        return int(self.erc20(token).balance_of(Web3.to_checksum_address(account or self.vault_address)).call(self.ctx))
 
     def call(self, to: str, signature: str, args_types: list[str], args: list, out_types: list[str]):
         from eth_abi import encode as abi_encode
@@ -179,18 +259,14 @@ def rehearse(cfg, deploy_ctx, session, instance, state_path: Path) -> dict:
     env = RehearsalEnv(cfg, deploy_ctx, session, instance, deposit)
     vault, deployer = env.vault, env.deployer
     usdc = env.erc20(underlying)
-    access = AccessManager(session.ctx, Web3.to_checksum_address(instance["access_manager"]))
+    access = AccessManager(Web3.to_checksum_address(instance["access_manager"]))
     am_address = Web3.to_checksum_address(instance["access_manager"])
     markets = {bf["market"]: deploy_ctx.market_id(bf["market"]) for bf in cfg.raw["balance_fuses"]}
 
-    # 1. roles the deployer needs only for the rehearsal (fork-only; recorded, never on a live chain)
-    granted = []
-    for role in REHEARSAL_ROLES:
-        rid = resolve_role_id(role)
-        if not has_role_raw(w3, am_address, rid, deployer):
-            access.grant_role(rid, deployer, 0).send()
-            wait_for_member(w3, am_address, rid, deployer, timeout_s=10, poll_interval_s=0.2)
-            granted.append(role)
+    # 1. roles the deployer needs only for the rehearsal (fork-only; recorded, never on a live chain).
+    #    After a Mode A handoff the deployer no longer holds ATOMIST, so the grant is signed by the
+    #    appointed holder. Mode B is unchanged: the deployer still holds the admin role.
+    granted = grant_rehearsal_roles(cfg, session, access, w3, am_address, deployer)
     _ok(f"deployer {deployer} holds rehearsal roles (granted now: {granted or 'none'})")
 
     # 1b. fork preparation: third-party state the strategy depends on but does not own (a market
@@ -216,12 +292,12 @@ def rehearse(cfg, deploy_ctx, session, instance, state_path: Path) -> dict:
     _ok(f"funded deployer with {deposit / 10**dec:g} underlying from {holder_ref}")
 
     # 3. deposit
-    nav0 = int(vault.total_assets().call())
-    shares0 = int(vault.balance_of(deployer).call())
-    usdc.approve(env.vault_address, deposit).send()
-    vault.deposit(deposit, deployer).send()
-    nav1 = int(vault.total_assets().call())
-    shares1 = int(vault.balance_of(deployer).call())
+    nav0 = int(vault.total_assets().call(session.ctx))
+    shares0 = int(vault.balance_of(deployer).call(session.ctx))
+    usdc.approve(env.vault_address, deposit).send(session.ctx)
+    vault.deposit(deposit, deployer).send(session.ctx)
+    nav1 = int(vault.total_assets().call(session.ctx))
+    shares1 = int(vault.balance_of(deployer).call(session.ctx))
     report["observations"]["deposit"] = {"amount": deposit, "nav_before": nav0, "nav_after": nav1, "shares": shares1 - shares0}
     for p in deposit_problems(deposit, nav0, nav1, shares1 - shares0):
         _fail(p)
@@ -242,11 +318,11 @@ def rehearse(cfg, deploy_ctx, session, instance, state_path: Path) -> dict:
     drift_limit = max_drift_bps(cfg.raw)
     nav_prev = nav1
     for b in batches:
-        vault.execute(b.actions).send()
-        nav_cached = int(vault.total_assets().call())
-        vault.update_markets_balances(list(markets.values())).send()
-        nav_fresh = int(vault.total_assets().call())
-        values = {name: int(vault.total_assets_in_market(mid).call()) for name, mid in markets.items()}
+        vault.execute(b.actions).send(session.ctx)
+        nav_cached = int(vault.total_assets().call(session.ctx))
+        vault.update_markets_balances(list(markets.values())).send(session.ctx)
+        nav_fresh = int(vault.total_assets().call(session.ctx))
+        values = {name: int(vault.total_assets_in_market(mid).call(session.ctx)) for name, mid in markets.items()}
         idle = env.balance_of(underlying)
         report["observations"][f"execute:{b.label}"] = {"nav_before": nav_prev, "nav_cached": nav_cached, "nav_fresh": nav_fresh,
                                                          "idle_underlying": idle, "markets": values, "exercises": b.exercises}
@@ -263,11 +339,11 @@ def rehearse(cfg, deploy_ctx, session, instance, state_path: Path) -> dict:
     if mod is not None:
         unwind = list(mod.build_batches(env, "unwind"))
         for b in unwind:
-            vault.execute(b.actions).send()
-            vault.update_markets_balances(list(markets.values())).send()
-            nav_fresh = int(vault.total_assets().call())
-            probs = execute_problems(b.label, nav_prev, int(vault.total_assets().call()), nav_fresh,
-                                     {n: int(vault.total_assets_in_market(m).call()) for n, m in markets.items()}, drift_limit)
+            vault.execute(b.actions).send(session.ctx)
+            vault.update_markets_balances(list(markets.values())).send(session.ctx)
+            nav_fresh = int(vault.total_assets().call(session.ctx))
+            probs = execute_problems(b.label, nav_prev, int(vault.total_assets().call(session.ctx)), nav_fresh,
+                                     {n: int(vault.total_assets_in_market(m).call(session.ctx)) for n, m in markets.items()}, drift_limit)
             for p in probs:
                 _fail(p)
             if not probs:
@@ -276,28 +352,28 @@ def rehearse(cfg, deploy_ctx, session, instance, state_path: Path) -> dict:
 
     # 6. withdraw through the configured path
     mode = withdrawal_mode(cfg.raw)
-    nav_before_w = int(vault.total_assets().call())
+    nav_before_w = int(vault.total_assets().call(session.ctx))
     bal_before = env.balance_of(underlying, deployer)
     if mode == "instant":
-        want = min(deposit // 2, int(vault.max_withdraw(deployer).call()))
+        want = min(deposit // 2, int(vault.max_withdraw(deployer).call(session.ctx)))
         if want <= 0:
             _fail("nothing is instantly withdrawable: no idle underlying and no instant-withdrawal fuse can free any")
         else:
-            vault.withdraw(want, deployer, deployer).send()
+            vault.withdraw(want, deployer, deployer).send(session.ctx)
     else:
         # Scheduled path, as the SDK walks it (tests/test_simulate_release_funds.py, shares variant):
         # requestShares -> time passes -> ALPHA releaseFunds(timestamp, shares) -> redeemFromRequest.
-        wm = WithdrawManager(session.ctx, Web3.to_checksum_address(instance["withdraw_manager"]))
-        shares = int(vault.balance_of(deployer).call()) // 2
-        wm.request_shares(shares).send()
+        wm = WithdrawManager(Web3.to_checksum_address(instance["withdraw_manager"]))
+        shares = int(vault.balance_of(deployer).call(session.ctx)) // 2
+        wm.request_shares(shares).send(session.ctx)
         _advance_time(w3, 3600)
-        wm.release_funds(timestamp=env.block_timestamp() - 1, shares=shares).send()
+        wm.release_funds(timestamp=env.block_timestamp() - 1, shares=shares).send(session.ctx)
         _advance_time(w3, 60)
-        want = int(vault.convert_to_assets(shares).call())
-        vault.redeem_from_request(shares, deployer, deployer).send()
+        want = int(vault.convert_to_assets(shares).call(session.ctx))
+        vault.redeem_from_request(shares, deployer, deployer).send(session.ctx)
     if want > 0:
         paid = env.balance_of(underlying, deployer) - bal_before
-        nav_after_w = int(vault.total_assets().call())
+        nav_after_w = int(vault.total_assets().call(session.ctx))
         report["observations"]["withdrawal"] = {"mode": mode, "requested": want, "paid": paid, "nav_before": nav_before_w, "nav_after": nav_after_w}
         probs = withdrawal_problems(want, paid, nav_before_w, nav_after_w)
         for p in probs:

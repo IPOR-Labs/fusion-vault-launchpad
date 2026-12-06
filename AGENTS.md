@@ -83,7 +83,7 @@ intent ──► strategies/<name>.md ──► strategies/<name>.json ──►
 | Clean state | delete `.deploy-state/<name>.json` (fork addresses) or pass `--force-restart` on the live run | — | no |
 | Live | `python -m deploy … --broadcast --i-understand-this-is-live` with real `RPC_URL` and funded key | live vault, state file | **yes** |
 | Live, wallet-signed | same with `--signer browser` (or `make sign`): the human signs each transaction on the local page in their wallet | live vault, state file | **yes**, and ask whether they want the page (section 3) |
-| Alpha roles, later | once the alpha (bot) exists: `python -m deploy <spec> --broadcast --signer browser --assign-alpha` (`make assign-alpha`); the base run defers ALPHA and the balance/rewards updater roles | role grants on the deployed vault | **yes** |
+| Alpha roles, later | once the alpha (bot) exists: `python -m deploy <spec> --broadcast --signer browser --assign-alpha` (`make assign-alpha`); the base run defers ALPHA and the balance/rewards updater roles. Mode A: refused — the handoff renounces ATOMIST, so those grants must already be in `roles.grants` | role grants on the deployed vault | **yes** |
 | Several connected vaults | write a campaign file (`docs/04-deploy.md` §5c), dry-run it with `python -m deploy.campaign <file>`, then `--broadcast --signer browser` (or `make sign-set`): one page, children first, connections signed after each parent | every vault's state file, `.deploy-state/<name>.campaign.json` | **yes**, for the whole set |
 | Verify | `python -m deploy … --verify-only` | report | no |
 | Harden | `docs/10-hardening.md`: edit roles/delays/fees/limits, re-run the affected steps, verify | hardened vault | **yes**, per run |
@@ -113,7 +113,8 @@ Each of these produced a check that now exists. Know why.
 - A universal swapper fuse was granted substrates in a **layout the fuse ignores**; every config check was green and the venue was dead. The loader enforces fuse family → encoding.
 - A public RPC stalled a live broadcast mid-sequence and hand-sent follow-ups raced nonces. Use a private RPC, run detached, and resume without `--force-restart`.
 - Every read-back check can be green on a vault that cannot be used: a substrate the fuse cannot act on, a market valued twice, a withdrawal path that cannot pay. The rehearsal stage (`--rehearse`) now deposits, executes every declared fuse, checks NAV after each batch and withdraws, on the fork, before anything is called verified.
-- A flash-loan vault passed every configuration check and reverted `HandlerNotFound()` on its first loop: nothing had registered the **callback handler** that routes Morpho's `onMorphoFlashLoan` back into the vault. The loader now refuses a `MorphoFlashLoanFuse` without its `callback_handlers[]` entry, step `03b` writes it, and verification reads it back from vault storage.
+- A flash-loan vault passed every configuration check and reverted `HandlerNotFound()` on its first loop: nothing had registered the **callback handler** that routes Morpho's `onMorphoFlashLoan` back into the vault. The loader now refuses a `MorphoFlashLoanFuse` without its `callback_handlers[]` entry, step `03b` writes it, and verification rebuilds the live handler map from `CallbackHandlerUpdated`.
+- A second callback handler registered mid-deploy still passed: the row read only the keys the strategy named and reported "all 1 callback handlers registered". The map is the event log, so a later update overwrites, a zero handler removes, and an extra, missing, or mismatched entry fails by name.
 
 ## 9. When you are unsure
 

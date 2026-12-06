@@ -91,6 +91,19 @@ def _clone_block(session, state) -> int | None:
         return None
 
 
+def abandon_unverified_rehearsal(*, signer, linger, verification_fails: int, rehearsal_fails: int) -> None:
+    """A key or impersonate rehearsal has no browser signer.
+
+    `linger` is `lambda: signer.linger(...)`. Calling it when `signer` is None raised
+    AttributeError and the process never printed the NOT VERIFIED line.
+    """
+    if signer is not None:
+        linger()
+    sys.exit(
+        f"NOT VERIFIED: verification fails={verification_fails}, rehearsal fails={rehearsal_fails}."
+    )
+
+
 def _install_capture(session) -> None:
     """DEPLOY_CAPTURE (set by the batch simulation): append every sent call, in order, with the step
     that sent it, so the live run can replay them as one batch."""
@@ -99,8 +112,8 @@ def _install_capture(session) -> None:
         return
     orig = session.ctx.send
 
-    def capture_send(to, data):
-        receipt = orig(to, data)
+    def capture_send(to, data, *, nonce=None):
+        receipt = orig(to, data, nonce=nonce)
         last = session.recorder.actions[-1] if session.recorder.actions else None
         hexdata = data if isinstance(data, str) else "0x" + bytes(data).hex()
         with open(path, "a") as f:
@@ -133,7 +146,7 @@ def _grant_link_whitelist(session, state) -> None:
         if has:
             rec.skipped, rec.note = True, "already granted"
             continue
-        receipt = AccessManager(session.ctx, am).grant_role(WHITELIST_ROLE_ID, vault, 0).send()
+        receipt = AccessManager(am).grant_role(WHITELIST_ROLE_ID, vault, 0).send(session.ctx)
         rec.executed, rec.tx_hash, rec.gas_used = True, receipt["transactionHash"].hex(), int(receipt["gasUsed"])
         print(f"[link] {vault} may now deposit into the child behind {am}: tx {rec.tx_hash}")
 
@@ -181,9 +194,14 @@ def _run_batch(cfg, session, state_path: Path, signer, linger, resume: dict | No
         managed = {v for k, v in inst.items() if k not in ("access_manager", "initial_owner") and v}
         managed |= {t for t, a in sim.authority.items() if a.lower() == am}     # e.g. the vault's price oracle
         limit = batch.batch_gas_limit(int(w3.eth.chain_id), int(w3.eth.get_block("latest")["gasLimit"]))
-        txs = batch.access_manager_txs(sim.calls, inst["access_manager"], managed, limit)
-        print(f"[batch] {len(sim.calls)} calls → {len(txs)} transaction(s): " + ", ".join(t["label"] for t in txs))
-        signer.set_batch(len(txs), batch_groups(txs, [r["step"] for r in sim.state.get("completed_steps", []) if r["step"] not in keep]))
+        chain_id = int(w3.eth.chain_id)
+        gas_multiplier = batch.positive_gas_multiplier(session.recorder.gas_multiplier)
+        caps = batch.batch_caps(chain_id, limit, gas_multiplier=gas_multiplier, log=print)
+        txs = batch.access_manager_txs(sim.calls, inst["access_manager"], managed, limit,
+                                       chain_id=chain_id, gas_multiplier=gas_multiplier)
+        plan = batch.chunk_plan(txs, caps, chain_id=chain_id)
+        print("[batch] chunk plan: " + json.dumps(plan))
+        signer.set_batch(len(plan["chunks"]), batch_groups(txs, [r["step"] for r in sim.state.get("completed_steps", []) if r["step"] not in keep]))
         signer.step_started("batch")
         hashes_per_call: list[str] = []
         for i, tx in enumerate(txs, 1):
@@ -426,8 +444,12 @@ def main(argv=None, *, shared_signer=None, signer_meta=None):
             rreport = rehearse(cfg, deploy_ctx, session, state.fusion_instance, state_path)
             if vreport["fail"] or rreport["fail"]:
                 save_state(state_path, state)
-                linger()
-                sys.exit(f"NOT VERIFIED: verification fails={len(vreport['fail'])}, rehearsal fails={len(rreport['fail'])}.")
+                abandon_unverified_rehearsal(
+                    signer=signer,
+                    linger=linger,
+                    verification_fails=len(vreport["fail"]),
+                    rehearsal_fails=len(rreport["fail"]),
+                )
 
     if args.broadcast:
         save_state(state_path, state)

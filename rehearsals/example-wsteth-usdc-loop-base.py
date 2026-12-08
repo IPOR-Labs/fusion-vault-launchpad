@@ -25,6 +25,7 @@ from deploy.rehearsal_rules import RehearsalBatch
 
 MORPHO_MARKET = "0x13c42741a359ac4a8aa8287d2be109dcf28344484f91185f9a79bd5a805a55ae"  # wstETH / USDC, LLTV 86%
 UNI_ROUTER = "0x2626664c2603336E57B271c5C0b26F421741e481"  # Uniswap SwapRouter02 on Base
+UNI_QUOTER = "0x3d4e44Eb1374240CE5F1B871ab261CD16335B76a"  # Uniswap QuoterV2 on Base (read-only quotes)
 FLASH_TO_DEPOSIT = 1.5  # 2.5x notional on the deposit, ~60% LTV under the 86% LLTV
 
 
@@ -36,6 +37,22 @@ def _uniswap_exact_input(env, token_in, path, amount_in):
         ["(bytes,address,uint256,uint256)"], [(path, env.vault_address, amount_in, 0)]
     )
     return [token_in, UNI_ROUTER], [approve, swap]
+
+
+def _quote(env, path, amount_in) -> int:
+    """What the route would deliver for `amount_in` right now (QuoterV2.quoteExactInput, an eth_call)."""
+    return int(env.call(UNI_QUOTER, "quoteExactInput(bytes,uint256)", ["bytes", "uint256"], [path, amount_in],
+                        ["uint256", "uint160[]", "uint32[]", "uint256"])[0])
+
+
+def _fuse_cap_bps(env, fuse) -> float | None:
+    """The swapper fuse's own slippage cap in bps (SLIPPAGE_REVERSE is 1e18 minus the cap), or None
+    when the deployed fuse does not expose it."""
+    try:
+        (reverse,) = env.call(fuse, "SLIPPAGE_REVERSE()", [], [], ["uint256"])
+    except Exception:
+        return None
+    return (10**18 - int(reverse)) / 10**14
 
 
 def _path(*hops):
@@ -53,15 +70,25 @@ def build_batches(env, stage: str) -> list[RehearsalBatch]:
     borrow = MorphoBorrowFuse(env.fuse("MorphoBorrowFuse"))
     swapper = UniversalTokenSwapperFuse(env.fuse("SwapFuseUniversalTokenSwapper"))
     exercises = ["MorphoFlashLoanFuse", "SwapFuseUniversalTokenSwapper", "MorphoCollateralFuse", "MorphoBorrowFuse"]
+    cap_bps = _fuse_cap_bps(env, env.fuse("SwapFuseUniversalTokenSwapper"))
 
     if stage == "open":
         # Size the loop from the rehearsal deposit, not from everything idle: a re-run on a used
         # fork vault would otherwise swap ever larger amounts through the same pools until the
         # swapper's oracle-vs-execution slippage check fails (UniversalTokenSwapperFuseSlippageFail).
+        #
+        # wstETH is thin on Base: the WETH/wstETH 0.01% pool this route uses held about 10 wstETH on
+        # 2026-12-08, and no other venue there was deeper within 1%. Keep the clip small (the example
+        # deposits 400 USDC, so it swaps 1,000) and ask the quoter first: a quote beyond the fuse's cap
+        # or beyond rehearsal.max_nav_drift_bps stops here with the numbers, before anything is sent.
+        # safe_swap_size quotes the same route at a ladder of sizes and reports the largest that fits.
         idle = min(env.balance_of(usdc), env.deposit)
         flash_amount = int(idle * FLASH_TO_DEPOSIT)
         total_in = idle + flash_amount
-        targets, data = _uniswap_exact_input(env, usdc, _path(usdc, 500, weth, 100, wsteth), total_in)
+        path = _path(usdc, 500, weth, 100, wsteth)
+        env.safe_swap_size("open: USDC -> wstETH", usdc, wsteth, lambda amount: _quote(env, path, amount), total_in, cap_bps)
+        env.require_swap_cost("open: USDC -> wstETH", usdc, total_in, wsteth, _quote(env, path, total_in), cap_bps)
+        targets, data = _uniswap_exact_input(env, usdc, path, total_in)
         loop = flash.flash_loan(asset=usdc, amount=flash_amount, actions=[
             swapper.swap(token_in=usdc, token_out=wsteth, amount_in=total_in, targets=targets, data=data),
             collateral.supply_collateral(market_id=MORPHO_MARKET, amount=10**30),  # fuse clamps to balance
@@ -80,7 +107,10 @@ def build_batches(env, stage: str) -> list[RehearsalBatch]:
             return []
         flash_amount = debt + debt // 1000 + 10**6  # accrued interest + 1 USDC buffer
         repay_all = borrow._action_raw("exit((bytes32,uint256,uint256))", [[mid, 0, borrow_shares]])  # by shares: exact
-        targets, data = _uniswap_exact_input(env, wsteth, _path(wsteth, 100, weth, 500, usdc), coll)
+        path = _path(wsteth, 100, weth, 500, usdc)
+        env.safe_swap_size("unwind: wstETH -> USDC", wsteth, usdc, lambda amount: _quote(env, path, amount), coll, cap_bps)
+        env.require_swap_cost("unwind: wstETH -> USDC", wsteth, coll, usdc, _quote(env, path, coll), cap_bps)
+        targets, data = _uniswap_exact_input(env, wsteth, path, coll)
         unwind = flash.flash_loan(asset=usdc, amount=flash_amount, actions=[
             repay_all,
             collateral.withdraw_collateral(market_id=MORPHO_MARKET, amount=coll),

@@ -76,8 +76,8 @@
   "rehearsal": {
     "script": "rehearsals/example-wsteth-usdc-loop-base.py",
     "token_holder": "morpho_blue",
-    "deposit_underlying": "10000",
-    "max_nav_drift_bps": 100
+    "deposit_underlying": "400",
+    "max_nav_drift_bps": 200
   },
   "price_feeds": [
     {

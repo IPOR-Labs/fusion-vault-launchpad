@@ -111,6 +111,82 @@ def execute_problems(label: str, nav_before: int, nav_after: int, nav_fresh: int
     return problems
 
 
+def to_wad(amount: int, price: int, decimals: int) -> int:
+    """Value of ``amount`` at ``price`` in 18 decimals; ``decimals`` is token decimals plus price
+    decimals. The same conversion the swapper fuse applies before its slippage check."""
+    if decimals >= 18:
+        return amount * price // 10 ** (decimals - 18)
+    return amount * price * 10 ** (18 - decimals)
+
+
+def swap_gap_bps(value_in: int, value_out: int) -> float:
+    """How much less a swap delivers than the oracle says it is worth, in basis points of the
+    value sent. Positive: the route pays less than the oracle (fees, price impact, oracle lag).
+    Negative: it pays more."""
+    if value_in <= 0:
+        raise ValueError("value_in must be positive")
+    return (value_in - value_out) * 10_000 / value_in
+
+
+def swap_cost_problems(label: str, value_in: int, value_out: int, nav_value: int,
+                       max_drift_bps: int, fuse_cap_bps: float | None = None) -> list[str]:
+    """Judge a QUOTED swap before it is sent. All three values are in the same unit (``to_wad``).
+
+    * above the swapper fuse's own cap the swap reverts, so say so instead of sending it;
+    * a swap inside the cap still moves totalAssets by its cost, and leverage multiplies that:
+      cost as a share of totalAssets must fit ``max_drift_bps`` or the batch fails the drift check
+      for a reason that has nothing to do with the accounting.
+    """
+    problems = []
+    gap = swap_gap_bps(value_in, value_out)
+    nav_move = bps_of(value_in - value_out, nav_value)
+    if fuse_cap_bps is not None and gap > fuse_cap_bps:
+        problems.append(
+            f"{label}: route too thin at this size — the quote is {gap:.1f} bps below the vault oracle, above the swapper "
+            f"fuse's {fuse_cap_bps:g} bps cap, so the swap would revert UniversalTokenSwapperFuseSlippageFail. "
+            f"Lower rehearsal.deposit_underlying or use a deeper route")
+    elif nav_move > max_drift_bps:
+        side = "below" if gap > 0 else "above"
+        problems.append(
+            f"{label}: route too thin at this size — the quote is {abs(gap):.1f} bps {side} the vault oracle, which is "
+            f"{nav_move:.1f} bps of totalAssets (limit {max_drift_bps}). Lower rehearsal.deposit_underlying or the leverage, "
+            f"use a deeper route, or raise rehearsal.max_nav_drift_bps if this cost is what the strategy accepts")
+    return problems
+
+
+def allowed_gap_bps(leverage: float, max_drift_bps: int, fuse_cap_bps: float | None = None) -> float:
+    """The widest gap to the oracle one swap may have. ``leverage`` is the amount swapped divided by
+    totalAssets: the swap's cost lands on totalAssets multiplied by it, and must fit ``max_drift_bps``.
+    The swapper fuse's own cap bounds it as well."""
+    if leverage <= 0:
+        raise ValueError("leverage must be positive")
+    by_drift = max_drift_bps / leverage
+    return by_drift if fuse_cap_bps is None else min(by_drift, fuse_cap_bps)
+
+
+def gap_fits(gap_bps: float | None, leverage: float, max_drift_bps: int, fuse_cap_bps: float | None = None) -> bool:
+    """One quoted size against both limits. ``None`` is a quote the venue could not give (the route
+    cannot fill that amount). A quote ABOVE the oracle passes the fuse and still moves totalAssets."""
+    if gap_bps is None:
+        return False
+    if fuse_cap_bps is not None and gap_bps > fuse_cap_bps:
+        return False
+    return abs(gap_bps) * leverage <= max_drift_bps
+
+
+def largest_safe_amount(ladder: list[tuple[int, float | None]], leverage: float, max_drift_bps: int,
+                        fuse_cap_bps: float | None = None) -> int | None:
+    """The largest quoted amount that fits, such that every smaller quoted amount fits too. Price impact
+    is not guaranteed to grow smoothly, so a size that fits above one that does not is not trusted.
+    ``ladder`` is (amount_in, gap_bps or None); None when even the smallest size does not fit."""
+    best = None
+    for amount, gap in sorted(ladder):
+        if not gap_fits(gap, leverage, max_drift_bps, fuse_cap_bps):
+            break
+        best = amount
+    return best
+
+
 def withdrawal_problems(requested: int, paid: int, nav_before: int, nav_after: int) -> list[str]:
     """The withdrawer must receive what was requested and NAV must drop by that amount."""
     problems = []

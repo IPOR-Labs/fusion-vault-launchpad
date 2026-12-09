@@ -35,6 +35,12 @@ from deploy.rehearsal_rules import (
     execute_problems,
     max_drift_bps,
     resolve_deposit_amount,
+    allowed_gap_bps,
+    gap_fits,
+    largest_safe_amount,
+    swap_cost_problems,
+    swap_gap_bps,
+    to_wad,
     withdrawal_mode,
     withdrawal_problems,
 )
@@ -111,6 +117,8 @@ class RehearsalEnv:
         self.underlying = Web3.to_checksum_address(cfg.raw["vault"]["underlying"])
         self.deposit = deposit
         self.deployer = Web3.to_checksum_address(session.signer)
+        self.swap_quotes: list[dict] = []   # filled by require_swap_cost
+        self.swap_sizes: list[dict] = []    # filled by safe_swap_size
 
     def fuse(self, name: str):
         return self.deploy_ctx.fuse(name)
@@ -131,6 +139,90 @@ class RehearsalEnv:
 
     def block_timestamp(self) -> int:
         return int(self.w3.eth.get_block("latest")["timestamp"])
+
+    # --- swap sizing: judge a quoted swap against the vault's own oracle before sending it ---
+    def oracle_value(self, token: str, amount: int) -> int:
+        """`amount` of `token` valued by the vault's own price oracle, in 18 decimals."""
+        oracle = Web3.to_checksum_address(
+            self.instance.get("price_manager") or self.vault.get_price_oracle_middleware_address().call())
+        price, price_decimals = self.call(oracle, "getAssetPrice(address)", ["address"],
+                                          [Web3.to_checksum_address(token)], ["uint256", "uint256"])
+        return to_wad(int(amount), int(price), _decimals(self.session, Web3.to_checksum_address(token)) + int(price_decimals))
+
+    def _symbol(self, token: str) -> str:
+        """The token's symbol for report lines; empty when the token does not answer."""
+        try:
+            return str(self.call(token, "symbol()", [], [], ["string"])[0])
+        except Exception:
+            return ""
+
+    def safe_swap_size(self, label: str, token_in: str, token_out: str, quote, planned_in: int,
+                       fuse_cap_bps: float | None = None,
+                       multiples: tuple[float, ...] = (0.1, 0.25, 0.5, 1, 2, 5, 10, 25, 50), refine: int = 6) -> dict:
+        """Quote one route at several sizes in one pass and report the largest single swap that stays
+        inside both limits. `quote(amount_in) -> amount_out` asks the venue (an eth_call; nothing is
+        sent). Sizes are `planned_in` times each of `multiples`; the edge between the last size that
+        fits and the first that does not is then halved `refine` times. The strategy's leverage is
+        kept as planned (amount swapped / totalAssets now), so the answer also says how large the
+        vault can be with this route. Stored under `observations.swap_sizes`; never raises."""
+        limit = max_drift_bps(self.cfg.raw)
+        nav_value = self.oracle_value(self.underlying, int(self.vault.total_assets().call()))
+        leverage = self.oracle_value(token_in, planned_in) / nav_value if nav_value else 0.0
+        result = {"label": label, "planned_in": int(planned_in), "limit_bps": limit, "fuse_cap_bps": fuse_cap_bps,
+                  "leverage": round(leverage, 3), "decimals_in": _decimals(self.session, Web3.to_checksum_address(token_in)),
+                  "symbol_in": self._symbol(token_in),
+                  "allowed_gap_bps": None, "safe_in": None, "ladder": []}
+        self.swap_sizes.append(result)
+        if leverage <= 0:
+            return result
+        result["allowed_gap_bps"] = round(allowed_gap_bps(leverage, limit, fuse_cap_bps), 1)
+
+        def gap_at(amount: int) -> float | None:
+            try:
+                out = int(quote(amount))
+                return swap_gap_bps(self.oracle_value(token_in, amount), self.oracle_value(token_out, out)) if out > 0 else None
+            except Exception:
+                return None   # the route cannot fill this amount
+
+        ladder: dict[int, float | None] = {}
+        for m in multiples:
+            amount = int(planned_in * m)
+            if amount > 0 and amount not in ladder:
+                ladder[amount] = gap_at(amount)
+        for _ in range(refine):
+            sizes = sorted(ladder)
+            low = largest_safe_amount(list(ladder.items()), leverage, limit, fuse_cap_bps)
+            above = [a for a in sizes if low is None or a > low]
+            if low is None or not above:
+                break   # nothing fits, or everything quoted fits
+            mid = (low + above[0]) // 2
+            if mid in ladder:
+                break
+            ladder[mid] = gap_at(mid)
+        result["ladder"] = [{"amount_in": a, "gap_bps": None if g is None else round(g, 1),
+                             "fits": gap_fits(g, leverage, limit, fuse_cap_bps)} for a, g in sorted(ladder.items())]
+        result["safe_in"] = largest_safe_amount(list(ladder.items()), leverage, limit, fuse_cap_bps)
+        result["all_fit"] = all(r["fits"] for r in result["ladder"])
+        return result
+
+    def require_swap_cost(self, label: str, token_in: str, amount_in: int, token_out: str, quoted_out: int,
+                          fuse_cap_bps: float | None = None) -> float:
+        """Stop before a swap the rehearsal cannot pass. `quoted_out` is what the route would deliver
+        for `amount_in` (ask the venue's quoter). Raises `RehearsalError` when the quote is beyond the
+        swapper fuse's cap (the swap would revert) or when its cost, as a share of totalAssets, is
+        beyond `rehearsal.max_nav_drift_bps`. Returns the gap to the oracle in bps and records it."""
+        value_in = self.oracle_value(token_in, amount_in)
+        value_out = self.oracle_value(token_out, quoted_out)
+        nav_value = self.oracle_value(self.underlying, int(self.vault.total_assets().call()))
+        limit = max_drift_bps(self.cfg.raw)
+        problems = swap_cost_problems(label, value_in, value_out, nav_value, limit, fuse_cap_bps)
+        if problems:
+            raise RehearsalError("; ".join(problems))
+        gap = swap_gap_bps(value_in, value_out)
+        nav_move = abs(value_in - value_out) * 10_000 / nav_value if nav_value else 0.0
+        self.swap_quotes.append({"label": label, "gap_bps": round(gap, 1), "nav_move_bps": round(nav_move, 1),
+                                 "limit_bps": limit, "fuse_cap_bps": fuse_cap_bps})
+        return gap
 
     # --- fork-only helpers for `prepare(env)` (third-party state the strategy depends on) ---
     def impersonated_send(self, sender: str, to: str, data: bytes, value: int = 0) -> dict:
@@ -160,6 +252,39 @@ class RehearsalEnv:
 
 
 # --- the stage -------------------------------------------------------------------------
+
+def _report_swap_sizes(env, report: dict, ok, warn) -> None:
+    """Move the size ladders the script quoted into the report, once each."""
+    for s in env.swap_sizes:
+        report["observations"].setdefault("swap_sizes", []).append(s)
+        unit = 10 ** s["decimals_in"]
+        sym = f" {s['symbol_in']}" if s.get("symbol_in") else ""
+        rungs = ", ".join(f"{r['amount_in'] / unit:,.6g} → " + ("no quote" if r["gap_bps"] is None else f"{r['gap_bps']:+.1f} bps")
+                          + ("" if r["fits"] else " ✗") for r in s["ladder"])
+        if s["allowed_gap_bps"] is None:
+            warn(f"size check '{s['label']}': not computed (totalAssets is zero)")
+            continue
+        basis = (f"a swap may sit {s['allowed_gap_bps']:g} bps from the vault oracle at {s['leverage']:g}x "
+                 f"(drift limit {s['limit_bps']} bps" + (f", fuse cap {s['fuse_cap_bps']:g} bps" if s["fuse_cap_bps"] is not None else "") + ")")
+        if s["safe_in"] is None:
+            warn(f"size check '{s['label']}': no quoted size fits; {basis}. Quoted in one pass{f' ({sym.strip()})' if sym else ''}: {rungs}")
+        else:
+            more = "at least " if s["all_fit"] else "about "
+            line = (f"size check '{s['label']}': one swap stays inside the limits up to {more}{s['safe_in'] / unit:,.6g}{sym} "
+                    f"(planned {s['planned_in'] / unit:,.6g}{sym}); {basis}. Quoted in one pass{f' ({sym.strip()})' if sym else ''}: {rungs}")
+            (ok if s["safe_in"] >= s["planned_in"] else warn)(line)
+    env.swap_sizes.clear()
+
+
+def _report_swap_quotes(env, report: dict, ok) -> None:
+    """Move the swap quotes the script checked into the report, once each."""
+    for q in env.swap_quotes:
+        report["observations"].setdefault("swap_quotes", []).append(q)
+        cap = f", fuse cap {q['fuse_cap_bps']:g} bps" if q["fuse_cap_bps"] is not None else ""
+        ok(f"quote '{q['label']}': {q['gap_bps']:+.1f} bps against the vault oracle, {q['nav_move_bps']:.1f} bps of "
+           f"totalAssets (limit {q['limit_bps']}{cap})")
+    env.swap_quotes.clear()
+
 
 def rehearse(cfg, deploy_ctx, session, instance, state_path: Path) -> dict:
     report: dict = {"ok": [], "warn": [], "fail": [], "observations": {}}
@@ -230,11 +355,18 @@ def rehearse(cfg, deploy_ctx, session, instance, state_path: Path) -> dict:
 
     # 4. execute the strategy batches from the script, checking the accounting after each
     batches: list[RehearsalBatch] = []
+    refused = False   # the script refused to build a batch (a quoted swap the rehearsal cannot pass)
     if mod is not None:
-        batches = list(mod.build_batches(env, "open"))
+        try:
+            batches = list(mod.build_batches(env, "open"))
+        except RehearsalError as e:
+            refused = True
+            _fail(f"{e} — nothing was executed")
     else:
         _warn("no rehearsal.script: no fuse is executed; only deposit and withdrawal are rehearsed")
-    for p in coverage_problems(cfg.raw, batches):
+    _report_swap_sizes(env, report, _ok, _warn)
+    _report_swap_quotes(env, report, _ok)
+    for p in ([] if refused else coverage_problems(cfg.raw, batches)):
         _fail(p)
     if batches and not coverage_problems(cfg.raw, batches):
         _ok(f"every declared fuse is exercised by the {len(batches)} batch(es): {sorted({n for b in batches for n in b.exercises})}")
@@ -261,7 +393,13 @@ def rehearse(cfg, deploy_ctx, session, instance, state_path: Path) -> dict:
 
     # 5. unwind (optional; a leveraged vault must free the underlying before it can pay a withdrawal)
     if mod is not None:
-        unwind = list(mod.build_batches(env, "unwind"))
+        try:
+            unwind = list(mod.build_batches(env, "unwind"))
+        except RehearsalError as e:
+            unwind = []
+            _fail(f"{e} — the position was left open")
+        _report_swap_sizes(env, report, _ok, _warn)
+        _report_swap_quotes(env, report, _ok)
         for b in unwind:
             vault.execute(b.actions).send()
             vault.update_markets_balances(list(markets.values())).send()

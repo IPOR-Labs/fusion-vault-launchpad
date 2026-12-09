@@ -362,10 +362,13 @@ def test_receipt_address_mismatch_records_mined_and_fails_loudly(mainnet_fork, m
     assert state.fusion_instance["plasma_vault"] == different
 
 
-def test_receipt_undecodable_records_nothing(mainnet_fork, monkeypatch):
-    """A clone that lands but whose receipt cannot be decoded fails loudly and
-    records nothing: a human must look up the transaction before rerunning."""
+def test_receipt_undecodable_is_remembered_and_never_cloned_twice(mainnet_fork, monkeypatch):
+    """A clone that lands but whose receipt cannot be decoded fails loudly and is
+    recorded as pending. The next run sends nothing: it stops while the receipt
+    still cannot be decoded, and adopts that same vault once it can."""
     session = _session(mainnet_fork)
+    w3 = session.ctx.web3
+    real_decode = session.factory.decode_clone_receipt
 
     def _undecodable(receipt):
         raise ValueError("duplicate FusionInstanceCreated events")
@@ -377,9 +380,26 @@ def test_receipt_undecodable_records_nothing(mainnet_fork, monkeypatch):
     state = DeployState(config_hash="receipt-undecodable")
     with pytest.raises(RuntimeError, match="could not be decoded") as caught:
         _run(session, expected, state)
-    assert "before rerunning" in str(caught.value)
+    assert "pending_clone_tx" in str(caught.value)
     assert state.fusion_instance is None
     assert not state.has_step("01_clone")
+    pending = state.pending_clone_tx
+    assert pending and pending.startswith("0x")
+    nonce = w3.eth.get_transaction_count(session.signer)
+
+    # Rerun while it still cannot be decoded: stops, sends nothing.
+    with pytest.raises(RuntimeError, match="could not be decoded"):
+        _run(session, expected, state)
+    assert w3.eth.get_transaction_count(session.signer) == nonce
+    assert state.pending_clone_tx == pending
+
+    # Rerun once it decodes: adopts the vault of the first transaction, sends nothing.
+    monkeypatch.setattr(session.factory, "decode_clone_receipt", real_decode)
+    _run(session, expected, state)
+    assert w3.eth.get_transaction_count(session.signer) == nonce
+    assert state.has_step("01_clone") and state.pending_clone_tx is None
+    assert next(r for r in state.completed_steps if r.step == "01_clone").tx_hashes == [pending]
+    assert w3.eth.get_code(w3.to_checksum_address(state.fusion_instance["plasma_vault"]))
 
 
 def test_factory_without_the_selector_fails_before_sending(anvil_fork):

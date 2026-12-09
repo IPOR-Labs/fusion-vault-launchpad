@@ -144,7 +144,7 @@ class RehearsalEnv:
     def oracle_value(self, token: str, amount: int) -> int:
         """`amount` of `token` valued by the vault's own price oracle, in 18 decimals."""
         oracle = Web3.to_checksum_address(
-            self.instance.get("price_manager") or self.vault.get_price_oracle_middleware_address().call())
+            self.instance.get("price_manager") or self.vault.get_price_oracle_middleware_address().call(self.ctx))
         price, price_decimals = self.call(oracle, "getAssetPrice(address)", ["address"],
                                           [Web3.to_checksum_address(token)], ["uint256", "uint256"])
         return to_wad(int(amount), int(price), _decimals(self.session, Web3.to_checksum_address(token)) + int(price_decimals))
@@ -166,7 +166,7 @@ class RehearsalEnv:
         kept as planned (amount swapped / totalAssets now), so the answer also says how large the
         vault can be with this route. Stored under `observations.swap_sizes`; never raises."""
         limit = max_drift_bps(self.cfg.raw)
-        nav_value = self.oracle_value(self.underlying, int(self.vault.total_assets().call()))
+        nav_value = self.oracle_value(self.underlying, int(self.vault.total_assets().call(self.ctx)))
         leverage = self.oracle_value(token_in, planned_in) / nav_value if nav_value else 0.0
         result = {"label": label, "planned_in": int(planned_in), "limit_bps": limit, "fuse_cap_bps": fuse_cap_bps,
                   "leverage": round(leverage, 3), "decimals_in": _decimals(self.session, Web3.to_checksum_address(token_in)),
@@ -213,7 +213,7 @@ class RehearsalEnv:
         beyond `rehearsal.max_nav_drift_bps`. Returns the gap to the oracle in bps and records it."""
         value_in = self.oracle_value(token_in, amount_in)
         value_out = self.oracle_value(token_out, quoted_out)
-        nav_value = self.oracle_value(self.underlying, int(self.vault.total_assets().call()))
+        nav_value = self.oracle_value(self.underlying, int(self.vault.total_assets().call(self.ctx)))
         limit = max_drift_bps(self.cfg.raw)
         problems = swap_cost_problems(label, value_in, value_out, nav_value, limit, fuse_cap_bps)
         if problems:

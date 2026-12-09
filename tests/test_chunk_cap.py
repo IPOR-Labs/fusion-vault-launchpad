@@ -31,7 +31,10 @@ def test_nitro_chains_keep_the_smaller_byte_cap():
 
 
 def test_every_row_is_bounded_by_eip7825():
-    assert CHAIN_TX_LIMITS and all(0 < r.max_gas <= MAINNET_GAS and r.max_signed_tx_bytes > 0 for r in CHAIN_TX_LIMITS.values())
+    assert CHAIN_TX_LIMITS and all(r.max_signed_tx_bytes > 0 and (r.max_gas is None or 0 < r.max_gas <= MAINNET_GAS)
+                                   for r in CHAIN_TX_LIMITS.values())
+    # The EIP-7825 gas cap is an Ethereum rule: only rows with a source for that chain carry it.
+    assert {c for c, r in CHAIN_TX_LIMITS.items() if r.max_gas is not None} == {1, 11155111}
 
 
 def test_chain_without_a_row_has_none():
@@ -57,7 +60,8 @@ def test_size_bound_grows_with_a_nonzero_value():
 
 def test_mainnet_gas_ceiling_is_eip7825_not_the_block_limit():
     assert batch_gas_limit(1, 45_000_000) == MAINNET_GAS
-    assert batch_gas_limit(42161, 1_125_899_906_842_624) == MAINNET_GAS      # Arbitrum reports a ~1e15 block limit
+    # Arbitrum reports a ~1e15 block limit and has no confirmed per-transaction gas cap: the old 30 M bound stays.
+    assert batch_gas_limit(42161, 1_125_899_906_842_624) == 30_000_000
 
 
 def test_chain_without_a_row_keeps_the_block_limit_and_says_so():
@@ -70,7 +74,7 @@ def test_chain_without_a_row_keeps_the_block_limit_and_says_so():
 
 def test_mainnet_caps_budget_uses_the_configured_multiplier():
     caps = batch_caps(1, 45_000_000, gas_multiplier=1.25)
-    assert caps.row and caps.gas_budget == 13_421_772 and caps.gas_multiplier == 1.25
+    assert caps.row and caps.gas_budget == 12_079_595 and caps.gas_multiplier == 1.25
     assert int(caps.gas_budget * caps.gas_multiplier) <= MAINNET_GAS
 
 
@@ -107,7 +111,7 @@ def test_mixed_plan_keeps_order_and_every_chunk_is_within_both_caps():
     assert _steps(txs) == [c["step"] for c in calls]
     assert len(txs) > 3
     for t in txs:
-        assert t["gas_used"] <= 13_421_772 <= MAINNET_GAS and t["signed_bytes"] <= MAINNET_BYTES
+        assert t["gas_used"] <= 12_079_595 <= MAINNET_GAS and t["signed_bytes"] <= MAINNET_BYTES
 
 
 def test_signed_bytes_is_measured_on_the_packed_transaction():
@@ -139,18 +143,18 @@ def test_one_call_over_eip7825_gas_is_refused_naming_the_cap():
 
 
 def test_one_call_the_configured_multiplier_would_push_past_eip7825_is_refused():
-    with pytest.raises(RuntimeError, match=r"13,421,772"):
+    with pytest.raises(RuntimeError, match=r"12,079,595"):
         access_manager_txs([_call(VAULT, "oversize", gas=14_000_000)], AM, {VAULT}, MAINNET_GAS, chain_id=1, gas_multiplier=1.25)
 
 
 def test_multiplier_above_125_refuses_a_call_the_old_budget_would_sign_over_the_cap():
-    """Regression: the fixed 80% budget (13,421,772) signed at 1.5 is 20,132,658 gas, which geth rejects under EIP-7825."""
-    assert int(13_421_772 * 1.5) > MAINNET_GAS
+    """Regression: a budget fixed for the 1.25 default (12,079,595) signed at 1.5 is 18,119,392 gas, which geth rejects under EIP-7825."""
+    assert int(12_079_595 * 1.5) > MAINNET_GAS
     caps = batch_caps(1, 45_000_000, gas_multiplier=1.5)
-    assert caps.gas_budget == 11_184_810
+    assert caps.gas_budget == 10_066_329
     assert int(caps.gas_budget * 1.5) <= MAINNET_GAS
     with pytest.raises(RuntimeError, match=r"gas_multiplier 1.5"):
-        access_manager_txs([_call(VAULT, "oversize", gas=13_421_772)], AM, {VAULT}, MAINNET_GAS, chain_id=1, gas_multiplier=1.5)
+        access_manager_txs([_call(VAULT, "oversize", gas=12_079_595)], AM, {VAULT}, MAINNET_GAS, chain_id=1, gas_multiplier=1.5)
 
 
 def test_zero_multiplier_is_refused_but_an_omitted_key_uses_the_signer_default(tmp_path):
@@ -170,7 +174,7 @@ def test_zero_multiplier_is_refused_but_an_omitted_key_uses_the_signer_default(t
     mult = gas_multiplier_from_execution(cfg.raw["execution"])
     assert mult == 1.25
     caps = batch_caps(1, 45_000_000, gas_multiplier=mult)
-    assert caps.gas_budget == 13_421_772
+    assert caps.gas_budget == 12_079_595
     txs = access_manager_txs([_call(VAULT, s, gas=9_000_000) for s in "ab"], AM, {VAULT}, 45_000_000,
                              chain_id=1, gas_multiplier=mult)
     assert [len(t["calls"]) for t in txs] == [1, 1]
@@ -187,7 +191,7 @@ def test_zero_multiplier_is_refused_but_an_omitted_key_uses_the_signer_default(t
 
 
 def test_call_exactly_at_the_gas_budget_is_accepted():
-    txs = access_manager_txs([_call(VAULT, "edge", gas=13_421_772)], AM, {VAULT}, MAINNET_GAS, chain_id=1, gas_multiplier=1.25)
+    txs = access_manager_txs([_call(VAULT, "edge", gas=12_079_595)], AM, {VAULT}, MAINNET_GAS, chain_id=1, gas_multiplier=1.25)
     assert len(txs) == 1
 
 
@@ -213,3 +217,28 @@ def test_chunk_plan_lists_caps_and_every_chunk():
     assert plan["gas_multiplier"] == 1.25 and plan["chunks"][0]["label"].startswith("AccessManager.multicall")
     assert [c["calls"] for c in plan["chunks"]] == [["a"], ["b"]]
     assert all(c["gas_used"] <= plan["max_gas"] and c["signed_bytes"] <= plan["max_signed_tx_bytes"] for c in plan["chunks"])
+
+
+# --- the gas cap applies only where a chain-specific source shows it; packing leaves headroom -------
+
+def test_gas_budget_leaves_headroom_under_the_cap_for_estimate_drift():
+    from deploy.batch import TX_CAP_FILL
+    caps = batch_caps(1, MAINNET_GAS, gas_multiplier=1.25)
+    assert caps.gas_capped
+    # A chunk packed to the budget may be estimated 10% above its simulated gas and still sign inside the cap.
+    assert int(caps.gas_budget * 1.10 * 1.25) <= MAINNET_GAS
+    assert caps.gas_budget == int(int(MAINNET_GAS * TX_CAP_FILL) / 1.25)
+
+
+@pytest.mark.parametrize("chain_id", [10, 8453, 137, 42161])
+def test_l2_rows_keep_the_block_rule_for_gas_and_only_bound_bytes(chain_id):
+    limit = batch_gas_limit(chain_id, 60_000_000)
+    assert limit == 30_000_000
+    caps = batch_caps(chain_id, limit, gas_multiplier=2.0)
+    assert caps.row and not caps.gas_capped and caps.max_signed_tx_bytes
+    assert caps.gas_budget == 24_000_000          # the block rule, not EIP-7825 and not divided by the multiplier
+    # A 10 M clone at a 2.0 multiplier is accepted there; under the Ethereum cap it would be refused.
+    txs = access_manager_txs([_call(VAULT, "clone-sized", gas=10_000_000)], AM, {VAULT}, limit, chain_id=chain_id, gas_multiplier=2.0)
+    assert len(txs) == 1
+    with pytest.raises(RuntimeError, match="gas per transaction"):
+        access_manager_txs([_call(VAULT, "clone-sized", gas=10_000_000)], AM, {VAULT}, MAINNET_GAS, chain_id=1, gas_multiplier=2.0)

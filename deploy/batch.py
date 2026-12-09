@@ -42,6 +42,10 @@ ROOT = Path(__file__).resolve().parent.parent
 HYPEREVM_CHAIN = 999
 HYPEREVM_BIG_BLOCK_GAS = 30_000_000
 BLOCK_FILL = 0.8          # keep each batch well under the block gas limit (7702 overhead, estimate drift)
+# Under a per-transaction gas cap the plan packs by SIMULATED gasUsed, but the live transaction is estimated
+# again, and that estimate is at least gasUsed (63/64 rule, refunds, the multicall/execute wrapping). Pack to
+# 90% of the cap so a chunk whose estimate drifts up is not signed above the cap after earlier chunks mined.
+TX_CAP_FILL = 0.9
 
 
 @dataclass
@@ -149,7 +153,7 @@ def batch_gas_limit(chain_id: int, latest_block_gas_limit: int) -> int:
     if chain_id == HYPEREVM_CHAIN:
         return HYPEREVM_BIG_BLOCK_GAS
     row = chain_tx_limits(chain_id)
-    if row:
+    if row and row.max_gas is not None:
         return min(int(latest_block_gas_limit), row.max_gas)
     return min(int(latest_block_gas_limit), MAX_TX_GAS)
 
@@ -158,7 +162,9 @@ def batch_gas_limit(chain_id: int, latest_block_gas_limit: int) -> int:
 class BatchCaps:
     """What one packed transaction may use on a chain. `gas_budget` is the largest estimate whose signed
     gas limit (`int(estimate * gas_multiplier)`, what `Web3Context.build_transaction` sets) stays inside
-    `max_gas`. `max_signed_tx_bytes` is None on a chain without a row."""
+    `max_gas * TX_CAP_FILL`. `gas_capped` is True only where the chain's row carries a per-transaction gas
+    cap; elsewhere the budget is the block rule (`gas_ceiling * BLOCK_FILL`) and one call above it is not
+    refused. `max_signed_tx_bytes` is None on a chain without a row."""
     chain_id: int | None
     max_gas: int
     gas_budget: int
@@ -166,6 +172,7 @@ class BatchCaps:
     gas_multiplier: float | None
     row: bool
     source: str
+    gas_capped: bool = False
 
 
 DEFAULT_GAS_MULTIPLIER = 1.25   # SDK default when execution.gas_multiplier is omitted (docs/03-strategy-json.md)
@@ -220,10 +227,15 @@ def batch_caps(chain_id: int | None, gas_ceiling: int, log=None, gas_multiplier:
     `gas_ceiling * BLOCK_FILL`, no byte bound) and `log` is told so; `chain_id=None` is that legacy split
     without the message."""
     row = chain_tx_limits(chain_id) if chain_id is not None else None
-    if row:
+    if row and row.max_gas is not None:
         mult = require_gas_multiplier(gas_multiplier)
         max_gas = min(int(gas_ceiling), row.max_gas)
-        return BatchCaps(chain_id, max_gas, _gas_budget(max_gas, mult), row.max_signed_tx_bytes, mult, True, row.source)
+        return BatchCaps(chain_id, max_gas, _gas_budget(int(max_gas * TX_CAP_FILL), mult), row.max_signed_tx_bytes, mult,
+                         True, row.source, gas_capped=True)
+    if row:
+        # A byte ceiling is published for this chain, a per-transaction gas cap is not: gas keeps the block rule.
+        return BatchCaps(chain_id, int(gas_ceiling), int(gas_ceiling * BLOCK_FILL), row.max_signed_tx_bytes, gas_multiplier,
+                         True, row.source)
     if chain_id is not None and log:
         log(f"[batch] chain {chain_id} has no per-chain transaction cap row (deploy/tx_limits.py): splitting by gas only at "
             f"{int(gas_ceiling * BLOCK_FILL):,} and not bounding signed bytes")
@@ -309,9 +321,9 @@ def access_manager_txs(calls: list[dict], access_manager: str, managed: set[str]
         return int(c.get("gas_used") or 0)
 
     def check(c: dict, signed: int) -> None:
-        if caps.row and gas(c) > caps.gas_budget:
+        if caps.gas_capped and gas(c) > caps.gas_budget:
             raise RuntimeError(f"chain {chain_id} allows {caps.max_gas:,} gas per transaction; with execution.gas_multiplier "
-                               f"{caps.gas_multiplier} the batch budget is {caps.gas_budget:,} (the signed limit is "
+                               f"{caps.gas_multiplier} and the {TX_CAP_FILL:.0%} fill the batch budget is {caps.gas_budget:,} (the signed limit is "
                                f"int(estimate * gas_multiplier)); one call ({c.get('label')}) uses {gas(c):,} gas and cannot be batched. "
                                f"Sources: {caps.source}")
         if caps.max_signed_tx_bytes is not None and signed > caps.max_signed_tx_bytes:
@@ -360,6 +372,6 @@ def chunk_plan(txs: list[dict], caps: BatchCaps, chain_id: int | None = None) ->
     signed bytes (an upper bound) and the simulated calls it carries."""
     return {"chain_id": chain_id, "max_gas": caps.max_gas, "gas_budget": caps.gas_budget,
             "gas_multiplier": caps.gas_multiplier, "max_signed_tx_bytes": caps.max_signed_tx_bytes,
-            "per_chain_row": caps.row, "source": caps.source,
+            "per_chain_row": caps.row, "gas_capped": caps.gas_capped, "source": caps.source,
             "chunks": [{"to": t["to"], "label": t.get("label"), "gas_used": t["gas_used"], "signed_bytes": t["signed_bytes"],
                         "calls": [c.get("label") for c in t["calls"]]} for t in txs]}

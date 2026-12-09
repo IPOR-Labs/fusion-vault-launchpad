@@ -9,10 +9,13 @@ transaction must be accepted by the chain's ingress, so the planner needs both c
   `core/txpool/legacypool/legacypool.go`: `txMaxSize = 4 * txSlotSize` (128 KiB = 131,072 bytes), also
   used by op-geth and bor. Arbitrum's Nitro sequencer takes at most `MaxTxDataSize` = 95,000 bytes by default.
 
-The rows were checked against the sources above on 2026-12-05. Only chains whose ceiling is published
-are listed. A chain with
-no row (HyperEVM: its byte ceiling is unconfirmed and it uses its 30 M big block) keeps the old
-block-gas split with no byte cap, and the planner says so.
+The rows were checked against the sources above on 2026-12-05. A ceiling is listed only where a source
+for THAT chain shows it is enforced. The EIP-7825 gas cap is an Ethereum rule: it is set on Ethereum and
+Sepolia. For Optimism, Base, Polygon and Arbitrum no chain-specific source for a per-transaction gas cap
+was confirmed (Arbitrum's ArbOS 51 allows 32 M), so those rows carry `max_gas=None`: the planner keeps the
+block-gas split for gas and applies only the byte ceiling. A chain with no row (HyperEVM: its byte ceiling
+is unconfirmed and it uses its 30 M big block) keeps the block-gas split with no byte cap, and the planner
+says so.
 """
 from __future__ import annotations
 
@@ -26,12 +29,13 @@ NITRO_MAX_TX_DATA_SIZE = 95_000
 
 @dataclass(frozen=True, slots=True)
 class ChainTxLimits:
-    max_gas: int
+    max_gas: int | None      # None: no per-transaction gas cap confirmed for this chain
     max_signed_tx_bytes: int
     source: str
 
 
 _EIP7825 = "gas: EIP-7825 (2^24), https://eips.ethereum.org/EIPS/eip-7825"
+_NO_GAS_CAP = "gas: no per-transaction cap confirmed for this chain, block gas limit rule"
 _GETH = ("bytes: geth core/txpool/legacypool/legacypool.go txMaxSize = 4 * txSlotSize (128 KiB), "
          "https://github.com/ethereum/go-ethereum/blob/master/core/txpool/legacypool/legacypool.go")
 _OP_GETH = ("bytes: op-geth core/txpool/legacypool/legacypool.go txMaxSize = 4 * txSlotSize (128 KiB), "
@@ -44,12 +48,10 @@ _NITRO = ("bytes: nitro execution/gethexec/sequencer.go MaxTxDataSize default 95
 CHAIN_TX_LIMITS: dict[int, ChainTxLimits] = {
     1: ChainTxLimits(EIP7825_TX_GAS_CAP, GETH_TX_MAX_SIZE, f"{_EIP7825}; {_GETH}"),
     11155111: ChainTxLimits(EIP7825_TX_GAS_CAP, GETH_TX_MAX_SIZE, f"{_EIP7825}; {_GETH}"),
-    10: ChainTxLimits(EIP7825_TX_GAS_CAP, GETH_TX_MAX_SIZE, f"{_EIP7825}; {_OP_GETH}"),
-    8453: ChainTxLimits(EIP7825_TX_GAS_CAP, GETH_TX_MAX_SIZE, f"{_EIP7825}; {_OP_GETH}"),
-    137: ChainTxLimits(EIP7825_TX_GAS_CAP, GETH_TX_MAX_SIZE, f"{_EIP7825}; {_BOR}"),
-    # ArbOS 51 raised Arbitrum's per-transaction execution gas to 32 M; the tighter EIP-7825 value stays
-    # the conservative bound.
-    42161: ChainTxLimits(EIP7825_TX_GAS_CAP, NITRO_MAX_TX_DATA_SIZE, f"{_EIP7825}; {_NITRO}"),
+    10: ChainTxLimits(None, GETH_TX_MAX_SIZE, f"{_NO_GAS_CAP}; {_OP_GETH}"),
+    8453: ChainTxLimits(None, GETH_TX_MAX_SIZE, f"{_NO_GAS_CAP}; {_OP_GETH}"),
+    137: ChainTxLimits(None, GETH_TX_MAX_SIZE, f"{_NO_GAS_CAP}; {_BOR}"),
+    42161: ChainTxLimits(None, NITRO_MAX_TX_DATA_SIZE, f"{_NO_GAS_CAP}; {_NITRO}"),
 }
 
 

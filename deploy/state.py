@@ -21,6 +21,10 @@ class DeployState:
     completed_steps: list[StepRecord] = field(default_factory=list)
     fusion_instance: dict[str, str] | None = None
     feeds: dict[str, str] = field(default_factory=dict)  # asset -> feed address
+    # A clone transaction that was sent but whose vault is not recorded yet (receipt wait timed out,
+    # receipt not decodable). While set, 01_clone refuses to send another clone. The tx hash, or
+    # "unknown" when the send failed before a hash was returned.
+    pending_clone_tx: str | None = None
 
     def has_step(self, name: str) -> bool:
         return any(r.step == name for r in self.completed_steps)
@@ -53,6 +57,7 @@ def load_state(path: Path, raw_config: dict, force_restart: bool = False) -> Dep
         completed_steps=steps,
         fusion_instance=data.get("fusion_instance"),
         feeds=data.get("feeds", {}),
+        pending_clone_tx=data.get("pending_clone_tx"),
     )
 
 
@@ -62,6 +67,7 @@ def save_state(path: Path, state: DeployState) -> None:
         "config_hash": state.config_hash,
         "fusion_instance": state.fusion_instance,
         "feeds": state.feeds,
+        "pending_clone_tx": state.pending_clone_tx,
         "completed_steps": [asdict(r) for r in state.completed_steps],
     }
     with path.open("w") as f:

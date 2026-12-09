@@ -21,6 +21,8 @@ from deploy.clone_fees import (
     eip1967_slot_int,
     implementation_from_slot,
     instance_addrs,
+    pending_clone_decision,
+    sent_clone_marker,
     receipt_mismatch,
     receipt_mismatch_message,
     missing_selector_message,
@@ -92,10 +94,35 @@ def _preview_clone(session, call, expected: ExpectedDaoFeePackage | None):
     return session.factory.decode_clone_result(bytes(raw))
 
 
-def _send_clone(session, call, expected: ExpectedDaoFeePackage | None):
+def _pending_clone_receipt(session, state):
+    """A clone sent by an earlier run and never recorded: its receipt when it mined (adopt it),
+    None when it reverted (clone again). Raises when the outcome cannot be read, so a rerun
+    can never create a second vault."""
+    pending = state.pending_clone_tx
+    status = receipt = None
+    if pending != "unknown":
+        try:
+            receipt = session.ctx.web3.eth.get_transaction_receipt(pending)
+            status = int(receipt["status"])
+        except Exception:
+            receipt = status = None
+    action, message = pending_clone_decision(pending, status)
+    if action == "stop":
+        raise RuntimeError(f"[{NAME}] refusing to clone: {message}")
+    print(f"[{NAME}] {message}")
+    if action == "resend":
+        state.pending_clone_tx = None
+        return None
+    return receipt
+
+
+def _send_clone(session, call, expected: ExpectedDaoFeePackage | None, state):
     try:
         return call.send(session.ctx)
     except Exception as exc:
+        # A send that may have reached the chain must block the next run from cloning again
+        # (the CLI saves state when a step raises).
+        state.pending_clone_tx = sent_clone_marker(exc)
         if expected is None:
             raise
         message = clone_with_expected_fees_failure(exc, sent=True)
@@ -230,25 +257,33 @@ def run(cfg, deploy_ctx, session, instance_holder, state, broadcast):
     # The vault exists only once the clone is mined. Read the addresses the receipt
     # actually created (not the preview) so a resume cannot re-clone, and fail loudly
     # if the mined vault differs from the preview or its receipt cannot be decoded.
-    receipt = _send_clone(session, call, expected)
+    # A clone an earlier run sent and never recorded is adopted here, never sent twice.
+    receipt = _pending_clone_receipt(session, state) if state.pending_clone_tx else None
+    adopted = receipt is not None
+    if not adopted:
+        receipt = _send_clone(session, call, expected, state)
     tx_hash = receipt["transactionHash"].hex()
     if not tx_hash.startswith("0x"):
         tx_hash = "0x" + tx_hash
+    # From here the transaction is on chain. Until its vault is recorded, the state says so.
+    state.pending_clone_tx = tx_hash
     try:
         mined = instance_addrs(session.factory.decode_clone_receipt(receipt))
     except Exception as exc:
         raise RuntimeError(
             f"[{NAME}] clone landed (tx {tx_hash}) but its receipt could not be decoded "
-            f"({exc}). The vault may exist; look up the transaction before rerunning — "
-            "nothing was recorded."
+            f"({exc}). The vault may exist. The transaction is recorded as pending_clone_tx in the "
+            "state file and the next run will not clone again: it reads this receipt and adopts "
+            "the vault once it can be decoded."
         ) from exc
-    mismatched = receipt_mismatch(addrs, mined)
+    # An adopted clone was previewed after it mined, so the preview is for the NEXT vault: not comparable.
+    mismatched = [] if adopted else receipt_mismatch(addrs, mined)
     state.fusion_instance = mined
     print(f"[{NAME}] tx {tx_hash} gas_used={receipt['gasUsed']}")
     if mismatched:
         print(f"[{NAME}] WARNING: mined addresses differ from the preview {mismatched}")
     else:
-        print(f"[{NAME}] mined addresses match the preview")
+        print(f"[{NAME}] " + ("adopted the vault of the earlier clone" if adopted else "mined addresses match the preview"))
     rec.executed = True
     rec.tx_hash = tx_hash
     rec.gas_used = int(receipt["gasUsed"])
@@ -272,6 +307,7 @@ def run(cfg, deploy_ctx, session, instance_holder, state, broadcast):
     # Record the mined addresses before raising on a mismatch: the vault exists, so a
     # resume must skip the clone, and a human reconciles the difference out of band.
     state.record(NAME, tx_hashes=[tx_hash], notes=notes)
+    state.pending_clone_tx = None
     if mismatched:
         raise RuntimeError(f"[{NAME}] {receipt_mismatch_message(mismatched, addrs, mined)}")
     return mined

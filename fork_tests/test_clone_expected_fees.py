@@ -247,7 +247,7 @@ def test_estimate_revert_in_send_is_would_revert_not_sent(mainnet_fork, monkeypa
     from deploy.state import DeployState
 
     state = DeployState(config_hash="estimate-revert")
-    with pytest.raises(RuntimeError, match="would revert, not sent") as caught:
+    with pytest.raises(RuntimeError, match="send was refused with revert data") as caught:
         _run(session, expected, state)
     message = str(caught.value)
     assert "DaoFeePackageMismatch" in message
@@ -404,3 +404,45 @@ def test_factory_without_the_selector_fails_before_sending(anvil_fork):
     assert w3.eth.get_transaction_count(session.signer) == nonce
     assert state.fusion_instance is None
     assert not state.has_step("01_clone")
+
+
+# --- no fork needed; lives here because the unit suite must not import the SDK-bound step ---
+
+class _FakeEth:
+    def __init__(self, receipts):
+        self.receipts = receipts
+
+    def get_transaction_receipt(self, tx_hash):
+        if tx_hash not in self.receipts:
+            raise LookupError("transaction not found")
+        return self.receipts[tx_hash]
+
+
+def _fake_session(receipts):
+    from types import SimpleNamespace
+    return SimpleNamespace(ctx=SimpleNamespace(web3=SimpleNamespace(eth=_FakeEth(receipts))))
+
+
+def test_clone_step_adopts_resends_or_stops_on_a_pending_clone():
+    from types import SimpleNamespace
+
+    from deploy.steps.s01_clone import _pending_clone_receipt
+
+    tx = "0x" + "cd" * 32
+    mined = {"status": 1, "transactionHash": bytes.fromhex("cd" * 32)}
+    state = SimpleNamespace(pending_clone_tx=tx)
+    assert _pending_clone_receipt(_fake_session({tx: mined}), state) is mined
+    assert state.pending_clone_tx == tx                     # stays until the vault is recorded
+
+    state = SimpleNamespace(pending_clone_tx=tx)
+    assert _pending_clone_receipt(_fake_session({tx: {"status": 0}}), state) is None
+    assert state.pending_clone_tx is None                   # reverted: cloning again is safe
+
+    state = SimpleNamespace(pending_clone_tx=tx)
+    with pytest.raises(RuntimeError, match="refusing to clone"):
+        _pending_clone_receipt(_fake_session({}), state)    # no receipt: never send a second clone
+    assert state.pending_clone_tx == tx
+
+    state = SimpleNamespace(pending_clone_tx="unknown")
+    with pytest.raises(RuntimeError, match="refusing to clone"):
+        _pending_clone_receipt(_fake_session({}), state)

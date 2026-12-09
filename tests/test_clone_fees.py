@@ -174,7 +174,7 @@ def test_mismatch_payload_names_both_packages():
     assert "Nothing was sent." in message
     assert "not recorded" not in message
     sent = clone_with_expected_fees_failure(_Revert("0x" + payload.hex()), sent=True)
-    assert "would revert, not sent" in sent
+    assert "send was refused with revert data" in sent
     assert "Nothing was sent." not in sent
     assert "not recorded" not in sent
 
@@ -220,7 +220,7 @@ def test_raw_web3_timeout_is_outcome_unknown_not_a_revert():
     """The browser signer's browser_send waits for the receipt itself and lets web3's
     raw TimeExhausted bubble out unwrapped (no SDK TransactionTimeout). Its message
     carries the tx hash, which must not be read as revert data: a timed-out clone may
-    still land, so it is outcome-unknown, never "would revert, not sent"."""
+    still land, so it is outcome-unknown, never reported as a refused send."""
     from web3.exceptions import TimeExhausted
 
     tx_hash = "0x" + "ab" * 32
@@ -247,7 +247,7 @@ def test_gas_estimate_revert_would_revert_and_was_not_sent():
     exc = ContractLogicError("execution reverted", data="0x" + payload.hex())
     message = clone_with_expected_fees_failure(exc, sent=True)
     assert message is not None
-    assert "would revert, not sent" in message
+    assert "send was refused with revert data" in message
     assert "DaoFeePackageMismatch" in message
     assert "expected management=31" in message
     assert "not recorded" not in message
@@ -276,7 +276,7 @@ def test_landed_transaction_error_names_the_hash():
     assert "DaoFeePackageMismatch" in message
     assert "State was not updated." in message
     assert "not recorded" not in message
-    assert "would revert, not sent" not in message
+    assert "send was refused with revert data" not in message
     assert "Nothing was sent." not in message
 
 
@@ -324,3 +324,43 @@ def test_receipt_mismatch_names_each_differing_field():
     assert _PREVIEW_ADDRS["plasma_vault"] in message
     assert mined["plasma_vault"] in message
     assert "do not re-clone" in message
+
+
+# --- a clone that was sent and never recorded must not be sent twice -------------------------
+
+def test_sent_clone_marker_keeps_the_hash_or_marks_the_outcome_unknown():
+    from deploy.clone_fees import UNKNOWN_CLONE_TX, sent_clone_marker
+
+    class TransactionTimeout(Exception):
+        tx_hash = "ab" * 32
+
+    class TimeExhausted(Exception):
+        pass
+
+    assert sent_clone_marker(TransactionTimeout("receipt wait")) == "0x" + "ab" * 32
+    assert sent_clone_marker(TimeExhausted("no receipt")) == UNKNOWN_CLONE_TX
+    assert sent_clone_marker(ValueError("execution reverted at estimate")) is None   # nothing was posted
+
+
+def test_pending_clone_decision_never_resends_while_the_outcome_is_unknown():
+    from deploy.clone_fees import UNKNOWN_CLONE_TX, pending_clone_decision
+
+    tx = "0x" + "cd" * 32
+    assert pending_clone_decision(tx, 1)[0] == "adopt"
+    assert pending_clone_decision(tx, 0)[0] == "resend"
+    action, message = pending_clone_decision(tx, None)
+    assert action == "stop" and tx in message and "pending_clone_tx" in message
+    action, message = pending_clone_decision(UNKNOWN_CLONE_TX, None)
+    assert action == "stop" and "hash was not returned" in message
+    assert pending_clone_decision(UNKNOWN_CLONE_TX, 1)[0] == "stop"   # no hash to read a receipt for
+
+
+def test_state_round_trips_the_pending_clone(tmp_path):
+    from deploy.state import DeployState, hash_config, load_state, save_state
+
+    raw = {"meta": {"name": "x"}}
+    state = DeployState(config_hash=hash_config(raw), pending_clone_tx="0x" + "cd" * 32)
+    save_state(tmp_path / "s.json", state)
+    assert load_state(tmp_path / "s.json", raw).pending_clone_tx == "0x" + "cd" * 32
+    assert load_state(tmp_path / "missing.json", raw).pending_clone_tx is None
+

@@ -3,7 +3,8 @@
 Not collected unless ``RUN_FORK_TESTS=1``, including by ``pytest .``. The default
 ``pytest`` run never sees this directory (``testpaths = tests``). A skip marker is
 too late: collection would already have imported the module. Every fork test
-needs an archive RPC in ``ETH_RPC_URL`` (never commit the URL). From the repo root:
+needs an archive RPC in ``ETH_RPC_URL`` (never commit the URL). The URL is passed to anvil on its
+command line, so it is visible in ``ps`` on a shared machine while the tests run. From the repo root:
 
     RUN_FORK_TESTS=1 ETH_RPC_URL=<mainnet archive RPC> \
         .venv/bin/python -m pytest fork_tests/ -q

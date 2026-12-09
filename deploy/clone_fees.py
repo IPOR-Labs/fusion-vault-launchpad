@@ -325,7 +325,11 @@ def would_revert_message(exc: BaseException, *, sent: bool) -> str | None:
     detail = describe_dao_fee_mismatch(payload)
     if detail is None:
         detail = f"FusionFactory.cloneWithExpectedFees reverted ({redact_urls(str(exc))})."
-    tail = "It would revert, not sent." if sent else "Nothing was sent."
+    # `sent` means the failure came from the send call, not the preview. A key signer estimates
+    # before posting, so this is a pre-send revert; a browser wallet may already have broadcast,
+    # so the text must not promise that nothing reached the chain.
+    tail = ("The send was refused with revert data. With a key signer nothing was posted; with a browser "
+            "wallet, check the wallet's activity for a transaction before rerunning." if sent else "Nothing was sent.")
     return f"{detail} {tail}"
 
 
@@ -342,6 +346,49 @@ def clone_with_expected_fees_failure(exc: BaseException, *, sent: bool) -> str |
     if is_landed_revert(exc):
         return landed_revert_message(exc)
     return would_revert_message(exc, sent=sent)
+
+
+UNKNOWN_CLONE_TX = "unknown"
+
+
+def sent_clone_marker(exc: BaseException) -> str | None:
+    """What to remember when a clone send raised: the tx hash if the exception carries one,
+    ``UNKNOWN_CLONE_TX`` when the outcome is unknown and no hash came back, None when nothing
+    reached the chain (a pre-send estimate revert, a wallet rejection)."""
+    tx_hash = _tx_hash_of(exc)
+    if tx_hash:
+        return tx_hash if tx_hash.startswith("0x") else "0x" + tx_hash
+    if is_outcome_unknown(exc):
+        return UNKNOWN_CLONE_TX
+    return None
+
+
+def pending_clone_decision(pending: str, receipt_status: int | None) -> tuple[str, str]:
+    """What 01_clone does with a clone that was sent earlier and never recorded.
+
+    ``receipt_status`` is the status of the receipt of ``pending`` (1 mined, 0 reverted), or
+    None when the node has no receipt. Returns (action, message):
+
+    * ``adopt``  — it mined: record that vault, do not clone again;
+    * ``resend`` — it reverted on chain: no vault exists, cloning again is safe;
+    * ``stop``   — the outcome cannot be read: a second clone could create a second vault.
+    """
+    if pending == UNKNOWN_CLONE_TX:
+        return "stop", (
+            "an earlier run sent a clone whose transaction hash was not returned and whose outcome is unknown. "
+            "Look up the signer's latest transactions to the FusionFactory. If the clone mined, set "
+            "pending_clone_tx in the state file to its transaction hash and rerun: the vault will be adopted. "
+            "If it never reached the chain, remove pending_clone_tx from the state file and rerun."
+        )
+    if receipt_status is None:
+        return "stop", (
+            f"an earlier run sent clone transaction {pending} and the node has no receipt for it. It may still "
+            "mine. Rerun once it has (the vault will be adopted), or, if it was dropped or replaced, remove "
+            "pending_clone_tx from the state file and rerun."
+        )
+    if int(receipt_status) == 1:
+        return "adopt", f"clone transaction {pending} from an earlier run mined; adopting its vault"
+    return "resend", f"clone transaction {pending} from an earlier run reverted on chain; no vault exists, cloning again"
 
 
 def instance_addrs(instance: object) -> dict[str, str]:

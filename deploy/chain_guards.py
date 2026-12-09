@@ -124,6 +124,32 @@ def role_table(events: list[tuple]) -> list[RoleHolding]:
     return [RoleHolding(role, account, delay) for (role, account), delay in sorted(held.items())]
 
 
+def role_state_problems(holdings: list[RoleHolding], granted: set[tuple[int, str]], is_member) -> list[str]:
+    """Where the event-built table and `hasRole` disagree.
+
+    `is_member(role, account) -> bool` reads the access manager's state. A holder in the table
+    that state denies, or a strategy grant that state confirms but the table lacks, means the
+    log read was incomplete (a truncated range, a scan that started after the grant): the table
+    cannot be used to say who holds roles.
+    """
+    problems = []
+    held = {(h.role, h.account) for h in holdings}
+    for role, account in sorted(held):
+        if not is_member(role, account):
+            problems.append(
+                f"role table disagrees with hasRole: events list {account} as holder of "
+                f"{describe_role(role)} ({role}) but hasRole is false; the event read is incomplete"
+            )
+    for role, account in sorted({(int(r), a.lower()) for r, a in granted} - held):
+        if is_member(role, account):
+            problems.append(
+                f"role table disagrees with hasRole: {account} holds {describe_role(role)} ({role}) "
+                "but no RoleGranted for it is in the scanned logs; the event read is incomplete, "
+                "so other holders may be missing too"
+            )
+    return problems
+
+
 def describe_role(role: int) -> str:
     return ROLE_NAMES.get(role, str(role))
 

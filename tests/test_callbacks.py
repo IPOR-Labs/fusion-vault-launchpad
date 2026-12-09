@@ -88,3 +88,55 @@ def test_handler_from_slot_word():
     word = b"\x00" * 12 + bytes.fromhex("314E23a66a07644e6c3Fd1a383bc3d9351C884dD")
     assert handler_from_slot_word(word) == "0x314e23a66a07644e6c3fd1a383bc3d9351c884dd"
     assert handler_from_slot_word(b"\x01") == "0x" + "00" * 19 + "01"   # short word is right-aligned
+
+
+# --- vault storage is read next to the event replay --------------------------------------------
+
+_SENDER = "0x" + "11" * 20
+_HANDLER = "0x" + "22" * 20
+_OTHER = "0x" + "33" * 20
+_SEL = "0x31f57072"
+_ZERO = "0x" + "00" * 20
+_DECLARED = [{"handler": _HANDLER, "sender": _SENDER, "selector": _SEL, "handler_name": "H", "sender_name": "S",
+              "signature": "onMorphoFlashLoan(uint256,bytes)"}]
+
+
+def test_storage_that_matches_events_and_strategy_has_no_problems():
+    from deploy.callbacks import callback_storage_problems
+
+    key = (_SENDER, _SEL)
+    assert callback_storage_problems({key: _HANDLER}, _DECLARED, {key: _HANDLER}) == []
+
+
+def test_events_match_the_strategy_but_storage_was_overwritten():
+    """The node returned the old event only; the slot already holds another handler."""
+    from deploy.callbacks import callback_storage_problems
+
+    key = (_SENDER, _SEL)
+    problems = callback_storage_problems({key: _HANDLER}, _DECLARED, {key: _OTHER})
+    assert len(problems) == 2
+    assert "the strategy declares" in problems[0] and _OTHER in problems[0]
+    assert "event read is incomplete or stale" in problems[1]
+
+
+def test_storage_cleared_after_the_last_event_returned():
+    from deploy.callbacks import callback_storage_problems
+
+    key = (_SENDER, _SEL)
+    problems = callback_storage_problems({key: _HANDLER}, _DECLARED, {key: _ZERO})
+    assert any("HandlerNotFound" in p for p in problems)
+
+
+def test_undeclared_key_whose_storage_disagrees_with_events_fails():
+    from deploy.callbacks import callback_storage_problems
+
+    key = (_OTHER, _SEL)
+    problems = callback_storage_problems({}, _DECLARED[:0], {key: _HANDLER})
+    assert len(problems) == 1 and "vault storage holds" in problems[0]
+
+
+def test_slot_from_a_selector_equals_the_slot_from_its_signature():
+    from deploy.callbacks import selector, storage_slot_for, storage_slot_for_selector
+
+    sig = "onMorphoFlashLoan(uint256,bytes)"
+    assert storage_slot_for_selector(_SENDER, selector(sig)) == storage_slot_for(_SENDER, sig)

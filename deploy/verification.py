@@ -12,10 +12,11 @@ from ipor_fusion.core.access import AccessManager
 from ipor_fusion.core.plasma_vault import PlasmaVault
 from ipor_fusion.core.withdraw_manager import WithdrawManager
 
+from web3.exceptions import ContractLogicError
 from deploy.encoders.feeds import build_get_source_of_asset_price, build_get_asset_price
 from deploy.callbacks import (
     CALLBACK_HANDLER_UPDATED, callback_map_problems, decode_callback_handler_updated,
-    live_callback_map, selector,
+    callback_storage_problems, handler_from_slot_word, live_callback_map, selector, storage_slot_for_selector,
 )
 from deploy.encoders.substrates import encode_substrates, canonical_check
 from deploy.fuses import classify_fuses, fuse_set_row_problems, queue_param_problems
@@ -349,18 +350,29 @@ def verify(cfg, deploy_ctx, session, instance, since_block: int | None = None, d
         live = live_callback_map(updates)
         declared = _declared_callbacks(cfg, deploy_ctx)
         problems = callback_map_problems(live, declared)
+        # Events find the extras, which storage cannot. Storage is what the vault will use, which
+        # events cannot guarantee (a later update the node has not indexed, a truncated log range).
+        # Read the slot of every declared and every live key and fail when the two disagree.
+        keys = {(d["sender"].lower(), d["selector"].lower()) for d in declared} | set(live)
+        stored = {
+            key: handler_from_slot_word(session.ctx.web3.eth.get_storage_at(
+                Web3.to_checksum_address(vault_addr),
+                storage_slot_for_selector(key[0], bytes.fromhex(key[1].removeprefix("0x")))))
+            for key in sorted(keys)
+        }
+        problems += callback_storage_problems(live, declared, stored)
         if problems:
             for problem in problems:
                 _fail(_checksum_addresses(problem))
         else:
             _ok(
                 f"all {len(live)} callback handlers registered "
-                f"(rebuilt from CallbackHandlerUpdated)"
+                f"(rebuilt from CallbackHandlerUpdated; vault storage agrees on {len(stored)} slot(s))"
             )
     except Exception as ex:
         _fail(
-            "callback handler audit could not read CallbackHandlerUpdated "
-            f"since the clone block: {ex}"
+            "callback handler audit could not read CallbackHandlerUpdated or the vault's "
+            f"callback storage since the clone block: {ex}"
         )
 
     # 7. total supply cap — DECIMALS-SAFE check. The cap is in SHARE units
@@ -396,7 +408,8 @@ def verify(cfg, deploy_ctx, session, instance, since_block: int | None = None, d
     # a handoff the grants name other accounts, so a role the deployer still holds
     # fails. A holder the strategy does not name fails too.
     try:
-        from deploy.chain_guards import format_role_table, role_row_problems, role_table
+        from deploy.chain_guards import format_role_table, role_row_problems, role_state_problems, role_table
+        from deploy.role_helpers import has_role_raw
         who = _audit_deployer(session, deployer)
         if who is None:
             _fail(
@@ -417,6 +430,15 @@ def verify(cfg, deploy_ctx, session, instance, since_block: int | None = None, d
             system = {str(v) for k, v in instance.items() if k != "initial_owner" and v}
             fails, notes = role_row_problems(
                 holdings, deployer=who, granted=granted, system_contracts=system,
+            )
+            # The table is built from logs alone. A provider that returns a truncated range, or a
+            # scan that starts too late, cannot be seen from the logs: compare every holder found
+            # and every expected grant with hasRole.
+            am_addr = Web3.to_checksum_address(instance["access_manager"])
+            fails += role_state_problems(
+                holdings, granted,
+                is_member=lambda role, account: has_role_raw(
+                    session.ctx.web3, am_addr, int(role), Web3.to_checksum_address(account)),
             )
             detail = f"role holders since clone block ({len(holdings)}): {format_role_table(holdings)}"
             deployer_addr = Web3.to_checksum_address(who)
@@ -443,15 +465,24 @@ def verify(cfg, deploy_ctx, session, instance, since_block: int | None = None, d
 def _logs_since(w3, address: str, topics: list, since_block: int | None) -> list:
     """Logs from `address` since the clone, oldest first.
 
-    `since_block` is the clone block when the caller knows it. Otherwise
-    binary-search for the first block where `address` has code, so an event in
-    that block is included and the scan does not start at genesis. A get_logs
+    `since_block` is the clone block when the caller knows it, used only if `address`
+    has no code one block earlier. Otherwise binary-search for the first block where
+    `address` has code, so an event in that block is included and the scan does not
+    start at genesis. A get_logs
     range the node rejects is retried in a smaller window; at 1,000 blocks the
     error is raised. Both the role row and the callback row use this: each
     passes the contract that emitted the event, which is created in the clone.
     """
     address = Web3.to_checksum_address(address)
     latest = int(w3.eth.block_number)
+    if since_block is not None and since_block > 0:
+        # A recorded clone block that is too late (a wrong or later tx hash in the state file) would
+        # hide earlier events. If the contract already had code one block earlier, do not trust it.
+        try:
+            if w3.eth.get_code(address, block_identifier=since_block - 1):
+                since_block = None
+        except Exception:
+            pass   # the node cannot serve that historical state; the hasRole / storage cross-checks still apply
     if since_block is not None:
         start = since_block
     else:
@@ -553,7 +584,10 @@ def _fuse_market_id(w3, fuse: str) -> int:
     selector = function_signature_to_4byte_selector("MARKET_ID()")
     try:
         raw = w3.eth.call({"to": Web3.to_checksum_address(fuse), "data": selector})
-    except Exception:
+    except (ContractLogicError, ValueError):
+        # The address reverted or has no such function: it is not a fuse. 0 is safe here because
+        # the id is used only for the replacement hint; the address is still reported. Any other
+        # error (transport, rate limit) propagates and fails the row.
         return 0
     data = bytes(raw)
     if len(data) < 32:

@@ -151,3 +151,37 @@ def test_mode_a_deployer_grant_still_held_is_present():
     assert any("all 1 role grants present" in msg for msg in oks)
     assert not warns
     assert not any("renounced by the handoff" in msg for msg in oks)
+
+
+# --- the event-built role table is cross-checked against hasRole ------------------------------
+
+def test_role_table_that_agrees_with_has_role_has_no_problems():
+    from deploy.chain_guards import role_state_problems, role_table
+
+    holder = "0x" + "aa" * 20
+    holdings = role_table([("granted", 200, holder, 0)])
+    assert role_state_problems(holdings, {(200, holder)}, is_member=lambda role, account: True) == []
+
+
+def test_holder_in_the_events_that_has_role_denies_fails():
+    from deploy.chain_guards import role_state_problems, role_table
+
+    holder = "0x" + "aa" * 20
+    holdings = role_table([("granted", 200, holder, 0)])
+    problems = role_state_problems(holdings, set(), is_member=lambda role, account: False)
+    assert len(problems) == 1 and "hasRole is false" in problems[0] and holder in problems[0]
+
+
+def test_grant_that_state_confirms_but_the_logs_lack_fails():
+    """A truncated log range: the strategy's grant is live on chain but no RoleGranted was returned."""
+    from deploy.chain_guards import role_state_problems
+
+    owner = "0x" + "bb" * 20
+    problems = role_state_problems([], {(1, owner.upper().replace("0X", "0x"))}, is_member=lambda role, account: True)
+    assert len(problems) == 1 and "no RoleGranted" in problems[0]
+
+
+def test_expected_grant_that_was_never_made_is_not_a_table_problem():
+    from deploy.chain_guards import role_state_problems
+
+    assert role_state_problems([], {(1, "0x" + "bb" * 20)}, is_member=lambda role, account: False) == []

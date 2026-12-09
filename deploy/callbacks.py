@@ -113,6 +113,16 @@ def storage_slot_for(sender: str, signature: str) -> int:
     return int.from_bytes(keccak(abi_encode(["bytes32", "uint256"], [key, CALLBACK_HANDLER_BASE_SLOT])), "big")
 
 
+def storage_slot_for_selector(sender: str, selector4: bytes) -> int:
+    """Storage slot of the handler for `(sender, selector)` when only the 4-byte selector is known
+    (a key found in an event the strategy does not declare)."""
+    sender_bytes = bytes.fromhex(sender.removeprefix("0x"))
+    if len(sender_bytes) != 20 or len(selector4) != 4:
+        raise ValueError(f"need a 20-byte sender and a 4-byte selector, got {sender!r} / {selector4!r}")
+    key = keccak(sender_bytes + bytes(selector4))
+    return int.from_bytes(keccak(abi_encode(["bytes32", "uint256"], [key, CALLBACK_HANDLER_BASE_SLOT])), "big")
+
+
 def handler_from_slot_word(word: bytes) -> str:
     """Decode an `eth_getStorageAt` word into a checksum-free lowercase address ('0x000…0' = unset)."""
     w = bytes(word).rjust(32, b"\x00")
@@ -212,5 +222,37 @@ def callback_map_problems(
             problems.append(
                 f"extra callback handler {live[(sender, sel)]} "
                 f"for sender {sender} selector {sel}"
+            )
+    return problems
+
+
+def callback_storage_problems(
+    live: dict[tuple[str, str], str], declared: list[dict], stored: dict[tuple[str, str], str],
+) -> list[str]:
+    """Compare the vault's storage with the declared handlers and with the event replay.
+
+    `stored` maps `(sender, selector)` (lowercase, `0x` selector) to the handler read with
+    `eth_getStorageAt` (`0x000…0` = unset). Storage is the state the vault uses: a declared
+    handler that storage does not hold fails, and so does any key where storage and the
+    replayed `CallbackHandlerUpdated` map disagree (an update the node has not indexed, or a
+    log range the provider truncated).
+    """
+    problems: list[str] = []
+    want = {(d["sender"].lower(), d["selector"].lower()): d for d in declared}
+    for key in sorted(stored):
+        in_storage = stored[key].lower()
+        in_events = live.get(key, _ZERO_HANDLER).lower()
+        entry = want.get(key)
+        where = f"sender {key[0]} selector {key[1]}"
+        if entry is not None and in_storage != entry["handler"].lower():
+            problems.append(
+                f"callback handler in vault storage for {where} is {in_storage}, the strategy declares "
+                f"{entry['handler_name']} {entry['handler']}"
+                + (" — first flash loan would revert HandlerNotFound()" if in_storage == _ZERO_HANDLER else "")
+            )
+        if in_storage != in_events:
+            problems.append(
+                f"callback handler for {where}: vault storage holds {in_storage} but the replayed "
+                f"CallbackHandlerUpdated events give {in_events}; the event read is incomplete or stale"
             )
     return problems

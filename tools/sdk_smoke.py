@@ -287,6 +287,7 @@ def check_nonce_forwarding(ctx, session, failures: list[str]) -> None:
 
     ctx.send = recording_send
     capture = Path(tempfile.mkstemp(prefix="sdk-smoke-capture-", suffix=".jsonl")[1])
+    previous_capture = os.environ.get("DEPLOY_CAPTURE")
     os.environ["DEPLOY_CAPTURE"] = str(capture)
     try:
         _install_capture(session)
@@ -296,7 +297,10 @@ def check_nonce_forwarding(ctx, session, failures: list[str]) -> None:
     except TypeError as exc:
         failures.append(f"capture_send rejected nonce=: {exc}")
     finally:
-        os.environ.pop("DEPLOY_CAPTURE", None)
+        if previous_capture is None:
+            os.environ.pop("DEPLOY_CAPTURE", None)
+        else:
+            os.environ["DEPLOY_CAPTURE"] = previous_capture
         capture.unlink(missing_ok=True)
         ctx.send = saved_send
         forwarded.clear()

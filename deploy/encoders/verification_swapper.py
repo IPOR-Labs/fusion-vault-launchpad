@@ -29,6 +29,9 @@ from eth_utils import function_signature_to_4byte_selector
 from web3 import Web3
 
 # Sourcify full match + eth_getCode, mainnet, 2026-12-05.
+# MAINNET_EXECUTOR is what `EXECUTOR()` returned on MAINNET_FUSE that day. Do not copy it into a
+# route: the recipient must be read from `EXECUTOR()` on the fuse the vault actually carries (another
+# chain, or a redeployed fuse, has another executor, and tokens sent to the wrong one are lost).
 MAINNET_FUSE = "0x9d147c2972195355Aa4D1c7ee6c169d46b3D31b4"
 MAINNET_MARKET_ID = 1202
 MAINNET_EXECUTOR = "0x70D4912532Ef2fD2Aec18792D32720668cDE6960"

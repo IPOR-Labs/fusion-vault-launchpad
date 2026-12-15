@@ -119,11 +119,12 @@ def _pending_clone_receipt(session, state):
 def _send_clone(session, call, expected: ExpectedDaoFeePackage | None, state):
     try:
         return call.send(session.ctx)
-    except Exception as exc:
+    except BaseException as exc:
         # A send that may have reached the chain must block the next run from cloning again
-        # (the CLI saves state when a step raises).
+        # (the CLI saves state when a step raises). BaseException, not Exception: Ctrl-C while
+        # signing or waiting for the receipt must leave the same mark.
         state.pending_clone_tx = sent_clone_marker(exc)
-        if expected is None:
+        if expected is None or not isinstance(exc, Exception):
             raise
         message = clone_with_expected_fees_failure(exc, sent=True)
         if message is None:

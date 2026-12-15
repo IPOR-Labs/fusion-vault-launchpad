@@ -413,6 +413,13 @@ def main(argv=None, *, shared_signer=None, signer_meta=None):
                 signer.finish({"ok": False, "failed_step": mod.NAME, "error": str(e), "state_file": str(state_path)})
                 linger()
             raise
+        except BaseException:
+            # Ctrl-C or an exit inside a step. Keep what the step marked (01_clone sets
+            # pending_clone_tx when its send is interrupted), or the next run could clone twice.
+            if args.broadcast:
+                save_state(state_path, state)
+                print(f"\n!!! Step {mod.NAME} interrupted; state saved to {state_path}")
+            raise
         if signer:
             signer.step_finished(mod.NAME)
         if args.broadcast:

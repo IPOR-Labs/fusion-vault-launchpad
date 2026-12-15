@@ -340,6 +340,9 @@ def test_sent_clone_marker_keeps_the_hash_or_marks_the_outcome_unknown():
     assert sent_clone_marker(TransactionTimeout("receipt wait")) == "0x" + "ab" * 32
     assert sent_clone_marker(TimeExhausted("no receipt")) == UNKNOWN_CLONE_TX
     assert sent_clone_marker(ValueError("execution reverted at estimate")) is None   # nothing was posted
+    # Ctrl-C can land after the post: never treat it as "nothing was sent".
+    assert sent_clone_marker(KeyboardInterrupt()) == UNKNOWN_CLONE_TX
+    assert sent_clone_marker(SystemExit(1)) == UNKNOWN_CLONE_TX
 
 
 def test_pending_clone_decision_never_resends_while_the_outcome_is_unknown():
@@ -351,7 +354,7 @@ def test_pending_clone_decision_never_resends_while_the_outcome_is_unknown():
     action, message = pending_clone_decision(tx, None)
     assert action == "stop" and tx in message and "pending_clone_tx" in message
     action, message = pending_clone_decision(UNKNOWN_CLONE_TX, None)
-    assert action == "stop" and "hash was not returned" in message
+    assert action == "stop" and "before a transaction hash was returned" in message and "interrupt" in message
     assert pending_clone_decision(UNKNOWN_CLONE_TX, 1)[0] == "stop"   # no hash to read a receipt for
 
 

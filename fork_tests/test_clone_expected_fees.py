@@ -466,3 +466,23 @@ def test_clone_step_adopts_resends_or_stops_on_a_pending_clone():
     state = SimpleNamespace(pending_clone_tx="unknown")
     with pytest.raises(RuntimeError, match="refusing to clone"):
         _pending_clone_receipt(_fake_session({}), state)
+
+
+def test_interrupted_clone_send_is_marked_so_the_next_run_does_not_clone_again():
+    """Ctrl-C during the send or the receipt wait is a BaseException. The step must still
+    mark the clone as possibly sent, and the next run must refuse to clone."""
+    from types import SimpleNamespace
+
+    from deploy.steps.s01_clone import _pending_clone_receipt, _send_clone
+
+    class _InterruptedCall:
+        def send(self, _ctx):
+            raise KeyboardInterrupt
+
+    for expected in (None, object()):
+        state = SimpleNamespace(pending_clone_tx=None)
+        with pytest.raises(KeyboardInterrupt):
+            _send_clone(SimpleNamespace(ctx=None), _InterruptedCall(), expected, state)
+        assert state.pending_clone_tx == "unknown"
+        with pytest.raises(RuntimeError, match="refusing to clone"):
+            _pending_clone_receipt(_fake_session({}), state)

@@ -354,11 +354,14 @@ UNKNOWN_CLONE_TX = "unknown"
 def sent_clone_marker(exc: BaseException) -> str | None:
     """What to remember when a clone send raised: the tx hash if the exception carries one,
     ``UNKNOWN_CLONE_TX`` when the outcome is unknown and no hash came back, None when nothing
-    reached the chain (a pre-send estimate revert, a wallet rejection)."""
+    reached the chain (a pre-send estimate revert, a wallet rejection).
+
+    An interrupt (Ctrl-C, an exit: any ``BaseException`` that is not an ``Exception``) can
+    arrive before the post or during the receipt wait, so it is always outcome-unknown."""
     tx_hash = _tx_hash_of(exc)
     if tx_hash:
         return tx_hash if tx_hash.startswith("0x") else "0x" + tx_hash
-    if is_outcome_unknown(exc):
+    if not isinstance(exc, Exception) or is_outcome_unknown(exc):
         return UNKNOWN_CLONE_TX
     return None
 
@@ -375,7 +378,8 @@ def pending_clone_decision(pending: str, receipt_status: int | None) -> tuple[st
     """
     if pending == UNKNOWN_CLONE_TX:
         return "stop", (
-            "an earlier run sent a clone whose transaction hash was not returned and whose outcome is unknown. "
+            "an earlier run was sending a clone and stopped (a timeout, a dropped connection or an interrupt) "
+            "before a transaction hash was returned, so its outcome is unknown. "
             "Look up the signer's latest transactions to the FusionFactory. If the clone mined, set "
             "pending_clone_tx in the state file to its transaction hash and rerun: the vault will be adopted. "
             "If it never reached the chain, remove pending_clone_tx from the state file and rerun."

@@ -69,7 +69,8 @@ def role_grant_findings(
     A Mode A grant whose account is the deployer is ``renounced by the handoff``
     only when that pair has a ``RoleRevoked`` since the clone block and the
     account no longer holds the role. Step 10 grants ``WHITELIST_ROLE`` to the
-    deployer; ``13_mode_a_handoff`` renounces it. A missing deployer grant with
+    deployer; the deployer renounces it at the handoff, a manual step
+    (docs/10-hardening.md). A missing deployer grant with
     no revoke, and every grant to another account, stays skipped. A grant the
     deployer still holds is present.
     """

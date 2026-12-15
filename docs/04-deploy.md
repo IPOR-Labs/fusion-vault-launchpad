@@ -9,7 +9,7 @@ Steps run in this order. The **index** is what `--from-step` and `--only-step` t
 | Idx | Step | What it does | Signer needs |
 |---|---|---|---|
 | 0 | `00_dry_run_report` | prints the plan header | — |
-| 1 | `01_clone` | `FusionFactory.clone(...)` → vault, access manager, fee/rewards/withdraw/context/price managers. Previews the deterministic addresses via `eth_call` first. | gas |
+| 1 | `01_clone` | `FusionFactory.clone(...)` → vault, access manager, fee/rewards/withdraw/context/price managers. Previews the deterministic addresses via `eth_call` first. When `vault.expected_dao_fee_package` is set, calls `cloneWithExpectedFees` instead and reverts if that package differs; a factory without the function fails before sending. | gas |
 | 2 | `01b_bootstrap_roles` | grants the **deployer** every role listed in `roles.grants` so one signer can run the pipeline | OWNER (from clone) |
 | 3 | `01c_total_supply_cap` | sets the cap from `total_supply_cap_underlying` using the vault's own `decimals()` | ATOMIST |
 | 4 | `02_add_fuses` | `addFuses` for every `fuses[].name`, gated on the on-chain `FuseWhitelist` | FUSE_MANAGER |
@@ -179,6 +179,17 @@ DEPLOYER_ADDRESS=0xYourDeployer python -m deploy strategies/<name>.json --broadc
 
 **Batch signing is the default.** With `--signer browser` the run first simulates the whole vault on a throwaway fork of the live RPC (needs anvil), then asks for the clone plus a few `AccessManager.multicall` transactions carrying every setup call, instead of one signature per call. Pass `--no-batch` to sign every call separately. Batching applies to a fresh vault only: a resumed run (existing state, `--from-step`, `--only-step`), `--assign-alpha` and `--rehearse` sign call by call.
 
+**Transaction chunk caps.** A packed transaction must be accepted by the chain's ingress, so the batch splits by two per-chain ceilings (`deploy/tx_limits.py`, checked 2026-12-05): gas per transaction and signed bytes per transaction. A single call above either one stops the batch with an error naming the call and the cap, before anything is signed; the fix is to split that action in the strategy (for example fewer substrates per call).
+
+| Chain | Max gas per tx | Max signed bytes | Sources |
+|---|---|---|---|
+| Ethereum (1), Sepolia (11155111) | 16,777,216 | 131,072 | [EIP-7825](https://eips.ethereum.org/EIPS/eip-7825); go-ethereum `core/txpool/legacypool/legacypool.go`, `txMaxSize = 4 * txSlotSize` (128 KiB) |
+| Base (8453), Optimism (10) | block rule | 131,072 | no per-transaction gas cap confirmed for these chains; op-geth `legacypool.go`, same `txMaxSize` |
+| Polygon (137) | block rule | 131,072 | no per-transaction gas cap confirmed; bor `legacypool.go`, same `txMaxSize` |
+| Arbitrum (42161) | block rule | 95,000 | no per-transaction gas cap confirmed (ArbOS 51 allows 32 M); Nitro `execution/gethexec/sequencer.go`, `MaxTxDataSize` default 95000 |
+
+The signed size is an upper bound of the EIP-1559 transaction (every field at its maximum width, type byte included; a real transaction is up to about 40 bytes smaller). EIP-7825 is an Ethereum rule, so the gas cap is applied only on rows with a source for that chain. "Block rule" means gas is split as before: 80% of the block gas limit, at most 30 M, and a single call above it is not refused; only the byte ceiling is enforced there. Under a gas cap, the gas budget of one chunk is `0.9 × max gas / gas_multiplier`, where `gas_multiplier` is the value the signer already resolved (`session.recorder.gas_multiplier`). An omitted `execution.gas_multiplier` is 1.25, the same default the SDK signs with (see `docs/03-strategy-json.md`); a present value that is not greater than 0 fails. The signed gas limit is `int(estimate * gas_multiplier)`, so the budget has to follow the multiplier. The 0.9 is headroom: chunks are packed by simulated gas used, the live transaction is estimated again, and that estimate can be higher. Before the first signature the run prints a chunk plan (gas, signed bytes and the calls in each transaction) and refuses a chunk over either cap. A chain without a row (HyperEVM keeps its 30 M big block, and its byte ceiling is not confirmed) keeps the old split by block gas only, with no byte bound, and does not need a multiplier; the run logs that it did.
+
 1. Before the first transaction the pipeline loads the dry-run plan for this exact strategy file (`.deploy-state/<name>.plan.json`); when it is missing or stale it runs the dry-run first. The page therefore lists **every signature of the run, per step**, before you sign anything.
 2. It starts a local page on `http://127.0.0.1:8789` (`--signer-port` changes it) and waits until a wallet connects with the right chain and, when `DEPLOYER_ADDRESS` is set, the right account. After connecting, the page shows a pre-flight: the deployer's gas balance and whether the factory holds a custom DAO fee package for this deployer. The package is fixed when the vault is cloned, so a missing custom package has to be fixed before the first signature.
    Before any wallet can connect, the page asks you to accept a short disclaimer: the page is provided as is, with no guarantee that it is fully reliable, and your wallet is the source of truth for what you sign. The pipeline refuses a wallet connection without it and logs the time of acceptance.
@@ -235,17 +246,19 @@ Keep campaign files next to the strategies they reference (outside this reposito
 | Check | Fail means |
 |---|---|
 | underlying matches | wrong vault |
-| fuses: declared ⊆ on-chain; standard factory fuses recognised; anything else warned | a declared fuse missing, or an unexpected fuse present |
+| fuses: declared ⊆ on-chain; standard factory fuses recognised; anything else warned | a declared fuse missing. An unexpected fuse warns here; the `check_fuses` row below fails it |
+| **`check_fuses`**: every on-chain fuse (action and balance) active on the chain's FuseWhitelist, and the declared set matches `getFuses()` | a declared fuse missing, an extra fuse (not declared, not a standard factory fuse), or a fuse that is not active on the whitelist, including a deprecated whitelisted fuse. The factory-planted request-fee balance fuse `0x1Da8ba6A01084bb9446C40A548d038a6eF87526F` warns instead: it has no whitelist entry and no deploy step clears it |
+| **deployer holds no role**: every holder and execution delay, replayed from `RoleGranted` / `RoleRevoked` since the clone block. The deployer is the address `01_clone` recorded (`owner_model.deployer`), not the keyless `--verify-only` signer | the deployer still holds a role the strategy does not grant them, or any other holder is not a strategy grant, a vault contract, or the IPOR DAO in its DAO role. A trial posture that grants the deployer its roles still passes; whitelist depositors are noted, not failed |
 | withdraw window | mismatch (instant-only = expected factory default) |
-| every `roles.grants` present | a grant failed or RPC lag |
+| every `roles.grants` present | a grant failed or RPC lag. Under Mode A, a grant whose account is the deployer is reported as renounced by the handoff only when `RoleRevoked` shows that revoke; a missing grant with no revoke stays skipped |
 | **every `price_feeds` asset returns a price from the vault's own oracle** | **the vault is broken** (deposits, withdrawals and accounting revert) |
 | **every derived dependency-graph edge present on-chain** | accounting does not cascade to the idle balance |
-| **every `callback_handlers[]` entry registered, read from vault storage** | the first flash loan reverts `HandlerNotFound()` |
+| **callback handlers match the strategy**: the live map rebuilt from `CallbackHandlerUpdated` since the clone (a later update overwrites, a zero handler removes), and the vault's storage slot for every declared and every live key | an extra, missing, or mismatched handler, or a slot that disagrees with the events (an update the node has not indexed, a truncated log range). The failure names each offending `(sender, selector)` |
 | instant-queue params long enough for each fuse family | instant withdrawals through that entry revert |
 | substrate sets: expected ⊆ on-chain, every word canonical for typed encodings | the fuse ignores the word; the venue is dead |
 | total supply cap in underlying terms | cap off by the decimals offset |
 
-The three bold rows are the **critical hazards**. They are read from the vault's own contracts, never from the shared middleware or the JSON. The rehearsal stage (§4b) adds the behavioural checks: deposit credited, every fuse executed, no double accounting, withdrawal paid.
+The price, dependency-graph and callback rows, plus `check_fuses` and the deployer row, are the **critical hazards**. The price, dependency-graph and callback rows are read from the vault's own contracts, never from the shared middleware or the JSON. `check_fuses` calls the SDK against the chain's FuseWhitelist and fails closed when that read fails. The deployer row passes once the grants name the accounts that should hold the roles and the deployer has renounced anything the strategy does not name them for. It is not a complete statement of who controls the vault: it replays `RoleGranted` and `RoleRevoked` and cross-checks every holder and every expected grant with `hasRole`. It does not read `RoleAdminChanged`, `RoleGuardianChanged`, `RoleGrantDelayChanged`, `TargetFunctionRoleUpdated`, `TargetAdminDelayUpdated`, `TargetClosed`, scheduled operations or the vault's `AuthorityUpdated`, and any of those changes control without adding a holder. Before ownership is handed over, check those separately. The rehearsal stage (§4b) adds the behavioural checks: deposit credited, every fuse executed, no double accounting, withdrawal paid.
 
 ## 7. Recovery and re-runs
 
@@ -257,3 +270,29 @@ The three bold rows are the **critical hazards**. They are read from the vault's
 | Someone changed configuration by hand on-chain | update the JSON to match, then reconcile the state file's `config_hash` (`deploy/state.py::hash_config`) instead of discarding state |
 | Need to redo one step | `--only-step N --broadcast …` |
 | Wrong chain by accident | the chain-id guard stops it; fix `RPC_URL` |
+
+## 7a. What a failed `01_clone` step tells you
+
+The clone is the one step that creates the vault, so its error message is written to say exactly whether a transaction reached the chain. Read the message, do not guess:
+
+| Message contains | What happened | What to do |
+|---|---|---|
+| `Nothing was sent.` | The preview `eth_call` (or the v11 selector check) reverted before anything was signed. No transaction exists. | Fix the cause (usually `vault.expected_dao_fee_package` not matching the on-chain package, or a pre-v11 factory) and re-run. Nothing to reconcile. |
+| `The send was refused with revert data …` | The preview passed but the gas estimate inside `send()` reverted — the DAO package changed between preview and inclusion. No transaction was posted; the signer's nonce is unchanged. | Re-read the package and re-run. Nothing to reconcile. |
+| `reverted on chain. State was not updated.` | A transaction landed and reverted. The vault was not created; the nonce advanced. | Fix the cause and re-run; the state file holds no clone, so the re-run clones afresh. |
+| `its outcome is unknown … before rerunning` | The transaction was posted but its receipt never confirmed (a timeout or a dropped connection). It **may still land**. The transaction is recorded as `pending_clone_tx` in the state file. | Re-run once the transaction has mined: `01_clone` reads its receipt, adopts the vault if it mined, clones again only if it reverted on chain, and refuses to send while the node has no receipt. If the transaction was dropped or replaced, remove `pending_clone_tx` from the state file and re-run. If no hash was returned (`pending_clone_tx` is `unknown`), look up the signer's last transaction to the factory and write its hash there, or remove the field if nothing was mined. |
+| `refusing to clone: an earlier run was sending a clone and stopped … its outcome is unknown` | The previous run stopped while the clone was being sent and no transaction hash came back: a timeout, a dropped connection, or Ctrl-C during signing or the receipt wait. `pending_clone_tx` is `unknown` in the state file. | Look up the signer's latest transactions to the FusionFactory. If the clone mined, write its hash to `pending_clone_tx` and re-run: the vault is adopted. If nothing reached the chain, remove the field and re-run. |
+| `receipt could not be decoded` | The clone landed but its receipt did not parse into a `FusionInstance`. The vault may exist. The transaction is recorded as `pending_clone_tx`, so the next run does not clone again. | Look up the transaction. Re-running reads the same receipt and adopts the vault once it decodes (for example after an SDK update); until then the step stops. |
+| `the mined clone receipt holds different addresses than the preview … do not re-clone` | The clone landed with addresses that differ from the preview. The **mined** addresses were recorded, so a resume skips the clone. | Reconcile the difference out of band; never re-clone. |
+
+The addresses recorded in `.deploy-state/<name>.json` always come from the mined receipt, never from the preview, so a resume can never re-clone a vault that already exists.
+
+These outcomes are covered by a dedicated mainnet-fork regression suite under `fork_tests/`, which is excluded from the default `pytest` run. It needs anvil and an archive RPC (never commit the URL):
+
+```bash
+RUN_FORK_TESTS=1 ETH_RPC_URL=<mainnet archive RPC> \
+    python -m pytest fork_tests/ -q
+```
+
+The shared anvil harness lives in `fork_tests/conftest.py`: one fork per module pinned to a known FusionFactory v11 block, plus an `anvil_fork` factory for a different block or chain.
+

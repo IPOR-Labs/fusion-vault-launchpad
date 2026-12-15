@@ -17,8 +17,9 @@ the unit suite can pin it:
     the pairs verified on-chain are listed; add a row when you verify a new one.
   * `callback_problems(...)` — cross-check `fuses[]` against `callback_handlers[]`.
   * `storage_slot_for(...)` — where the vault stores the handler, so the step can
-    skip an entry that is already set and the verifier can read it back without
-    a getter (the contract exposes none).
+    skip an entry that is already set (the contract exposes no getter). The
+    verifier does not use this slot: reading only the declared keys misses every
+    extra handler. It rebuilds the live map from `CallbackHandlerUpdated`.
 """
 from __future__ import annotations
 
@@ -112,7 +113,146 @@ def storage_slot_for(sender: str, signature: str) -> int:
     return int.from_bytes(keccak(abi_encode(["bytes32", "uint256"], [key, CALLBACK_HANDLER_BASE_SLOT])), "big")
 
 
+def storage_slot_for_selector(sender: str, selector4: bytes) -> int:
+    """Storage slot of the handler for `(sender, selector)` when only the 4-byte selector is known
+    (a key found in an event the strategy does not declare)."""
+    sender_bytes = bytes.fromhex(sender.removeprefix("0x"))
+    if len(sender_bytes) != 20 or len(selector4) != 4:
+        raise ValueError(f"need a 20-byte sender and a 4-byte selector, got {sender!r} / {selector4!r}")
+    key = keccak(sender_bytes + bytes(selector4))
+    return int.from_bytes(keccak(abi_encode(["bytes32", "uint256"], [key, CALLBACK_HANDLER_BASE_SLOT])), "big")
+
+
 def handler_from_slot_word(word: bytes) -> str:
     """Decode an `eth_getStorageAt` word into a checksum-free lowercase address ('0x000…0' = unset)."""
     w = bytes(word).rjust(32, b"\x00")
     return "0x" + w[-20:].hex()
+
+
+# CallbackHandlerUpdated(address indexed handler, address indexed sender, bytes4 indexed sig)
+# is emitted by the vault: PlasmaVault's fallback delegatecalls PlasmaVaultBase,
+# which calls CallbackHandlerLib. All three fields are indexed. `bytes4` is
+# left-aligned in the topic (ABI trailing-zero pad); `address` is right-aligned.
+# A zero handler clears that (sender, selector): updateCallbackHandler writes
+# the address even when it is zero, and handleCallback treats address(0) as
+# HandlerNotFound.
+# IPOR-Labs/ipor-fusion@4c88021 contracts/libraries/CallbackHandlerLib.sol,
+# read 2026-12-06.
+CALLBACK_HANDLER_UPDATED = "CallbackHandlerUpdated(address,address,bytes4)"
+_ZERO_HANDLER = "0x" + "00" * 20
+
+
+def decode_callback_handler_updated(log) -> tuple[str, str, str]:
+    """`(handler, sender, selector)` from one CallbackHandlerUpdated log.
+
+    Addresses are lowercase. `selector` is `0x` plus 8 hex chars. A zero
+    handler is a removal of that `(sender, selector)`.
+    """
+    topics = log["topics"]
+    if len(topics) < 4:
+        block = log.get("blockNumber", "?")
+        raise ValueError(
+            f"CallbackHandlerUpdated log at block {block} has {len(topics)} topics, "
+            f"expected 4 (handler, sender and sig are indexed)"
+        )
+    handler = "0x" + bytes(topics[1])[-20:].hex()
+    sender = "0x" + bytes(topics[2])[-20:].hex()
+    # bytes4 is left-aligned in the 32-byte topic (trailing zeros), not right-aligned.
+    selector_hex = "0x" + bytes(topics[3])[:4].hex()
+    return handler, sender, selector_hex
+
+
+def live_callback_map(updates: list[tuple[str, str, str]]) -> dict[tuple[str, str], str]:
+    """Rebuild `(sender, selector) -> handler` from CallbackHandlerUpdated, in order.
+
+    A later update overwrites an earlier one. A zero handler removes the key,
+    so a registration that was later cleared is not live.
+    """
+    live: dict[tuple[str, str], str] = {}
+    for handler, sender, sel in updates:
+        key = (sender.lower(), sel.lower())
+        if handler.lower() == _ZERO_HANDLER:
+            live.pop(key, None)
+        else:
+            live[key] = handler.lower()
+    return live
+
+
+def callback_map_problems(
+    live: dict[tuple[str, str], str], declared: list[dict],
+) -> list[str]:
+    """Name every extra, missing, or mismatched callback handler.
+
+    `declared` entries carry lowercase `handler` and `sender`, a `0x` selector,
+    and the strategy names (`handler_name`, `sender_name`, `signature`).
+    """
+    problems: list[str] = []
+    want: dict[tuple[str, str], dict] = {}
+    conflicts: set[tuple[str, str]] = set()
+    for entry in declared:
+        key = (entry["sender"].lower(), entry["selector"].lower())
+        prev = want.get(key)
+        if prev is not None and prev["handler"].lower() != entry["handler"].lower():
+            conflicts.add(key)
+            problems.append(
+                "mismatched callback handler for sender "
+                f"{entry['sender_name']} {entry['sender']} "
+                f"signature {entry['signature']} selector {entry['selector']}: "
+                f"declared {prev['handler_name']} {prev['handler']} and "
+                f"{entry['handler_name']} {entry['handler']}"
+            )
+        want[key] = entry
+    for key, entry in want.items():
+        if key in conflicts:
+            continue
+        label = (
+            f"{entry['handler_name']} for sender {entry['sender_name']} {entry['sender']} "
+            f"signature {entry['signature']} selector {entry['selector']}"
+        )
+        got = live.get(key)
+        if got is None:
+            problems.append(f"missing callback handler {label}")
+        elif got != entry["handler"].lower():
+            problems.append(
+                f"mismatched callback handler {label}: "
+                f"declared {entry['handler']}, on-chain {got}"
+            )
+    for sender, sel in sorted(live):
+        if (sender, sel) not in want:
+            problems.append(
+                f"extra callback handler {live[(sender, sel)]} "
+                f"for sender {sender} selector {sel}"
+            )
+    return problems
+
+
+def callback_storage_problems(
+    live: dict[tuple[str, str], str], declared: list[dict], stored: dict[tuple[str, str], str],
+) -> list[str]:
+    """Compare the vault's storage with the declared handlers and with the event replay.
+
+    `stored` maps `(sender, selector)` (lowercase, `0x` selector) to the handler read with
+    `eth_getStorageAt` (`0x000…0` = unset). Storage is the state the vault uses: a declared
+    handler that storage does not hold fails, and so does any key where storage and the
+    replayed `CallbackHandlerUpdated` map disagree (an update the node has not indexed, or a
+    log range the provider truncated).
+    """
+    problems: list[str] = []
+    want = {(d["sender"].lower(), d["selector"].lower()): d for d in declared}
+    for key in sorted(stored):
+        in_storage = stored[key].lower()
+        in_events = live.get(key, _ZERO_HANDLER).lower()
+        entry = want.get(key)
+        where = f"sender {key[0]} selector {key[1]}"
+        if entry is not None and in_storage != entry["handler"].lower():
+            problems.append(
+                f"callback handler in vault storage for {where} is {in_storage}, the strategy declares "
+                f"{entry['handler_name']} {entry['handler']}"
+                + (" — first flash loan would revert HandlerNotFound()" if in_storage == _ZERO_HANDLER else "")
+            )
+        if in_storage != in_events:
+            problems.append(
+                f"callback handler for {where}: vault storage holds {in_storage} but the replayed "
+                f"CallbackHandlerUpdated events give {in_events}; the event read is incomplete or stale"
+            )
+    return problems

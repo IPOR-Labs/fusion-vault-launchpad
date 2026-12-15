@@ -9,7 +9,7 @@
   },
   "fuse_whitelist_gate": {
     "skip": true,
-    "reason": "Polygon FuseWhitelist 0xF3Ed6420298c2948D1E001D1995072419C230429 is empty (no types, states or fuses, read 2026-10-30); fuses come from ipor-abi IL-8867 and were checked for code and MARKET_ID",
+    "reason": "Polygon FuseWhitelist 0xF3Ed6420298c2948D1E001D1995072419C230429 is empty (no types, states or fuses, read 2026-10-30); fuses come from ipor-abi and were checked for code and MARKET_ID",
     "checked": "2026-10-30"
   }
 }

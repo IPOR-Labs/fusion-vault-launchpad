@@ -63,6 +63,7 @@ Before a **live** broadcast, `deploy/guards.py` additionally refuses any configu
 | `total_supply_cap` | escape hatch: raw cap in **share** units. Avoid. |
 | `redemption_delay_seconds` | anti-flash-loan guard between deposit and withdraw/transfer; default 1; **immutable after clone** |
 | `dao_fee_package_index` | **immutable.** Index into the factory's fee packages. Read the current packages with `getDaoFeePackage(uint256)` on the FusionFactory and confirm with the human. |
+| `expected_dao_fee_package` | optional. `{management_fee, performance_fee, fee_recipient}` in factory units (10000 = 100%). When set, `01_clone` calls `cloneWithExpectedFees` and the clone reverts with `DaoFeePackageMismatch` if the factory's package at `dao_fee_package_index` differs. Omit or `null` to keep plain `clone`. A factory without the function (FusionFactory v10 and earlier) fails before sending. A business client's own packages are checked before the global ones. |
 | `initial_owner_override` | the appointed **final** OWNER. `null` = the deployer. |
 | `deployer_temporary_owner` | `true`: clone under the deployer so it keeps a temporary OWNER role alongside the appointed owner (useful when an agent will later run hardening steps and renounce). `false`/`null`: clone under the appointed owner only. Make it an explicit decision. |
 
@@ -107,6 +108,8 @@ Every market you act on needs a balance fuse. Include `ERC20_VAULT_BALANCE` with
 
 The **Universal Token Swapper encoding is dictated by the fuse family, not the market**. A word in the wrong layout is silently ignored by the fuse and every swap reverts. `deploy/swapper.py` enforces name → encoding at load; `--verify-only` fails on non-canonical words.
 
+Rehearsals encode `UniversalTokenSwapperWithVerificationFuse.enter` with `deploy.encoders.verification_swapper.UniversalTokenSwapperWithVerificationFuse`. `ipor-fusion` 4.4.0 has no wrapper for it. The calldata is `enter((address,address,uint256,(address[],bytes[],uint256[],address[])))`, selector `0x44ce06fa`. There is no `minAmountOut` and no slippage substrate: the cap is immutable on the fuse. The route must deliver `tokenOut` to the fuse's `EXECUTOR`, not to the vault. Read that address with `EXECUTOR()` on the fuse the vault actually carries, at the time of the swap: `MAINNET_EXECUTOR` in the encoder module is the mainnet value on the date checked, not a constant to copy to another chain or a redeployed fuse. The mainnet instance `0x9d147c2972195355Aa4D1c7ee6c169d46b3D31b4` (market 1202, ipor-abi `SwapFuseUniversalTokenSwapperWithVerificationV2`) was checked on 2026-12-05: that selector is in the bytecode, the other swapper `enter` selectors are not, and `SLIPPAGE_REVERSE` is 0.98e18 (a fixed 2% USD cap).
+
 ### `callback_handlers[]`
 
 `{handler, sender, signature}`. Some fuses make an external protocol call the vault **back** in the middle of `execute()`; a Morpho flash loan calls `onMorphoFlashLoan(uint256,bytes)`. The vault only accepts such a call if a handler is registered for that `(sender, selector)` pair; otherwise it reverts `HandlerNotFound()` (`0x4bf4de4e`) on the first flash loan, after every other check has passed. Nothing else in the configuration reveals the gap, which is why the loader enforces it.
@@ -117,7 +120,7 @@ The **Universal Token Swapper encoding is dictated by the fuse family, not the m
 | `sender` | the contract that calls back: an address, or a top-level context key such as `morpho_blue` |
 | `signature` | canonical callback signature, no spaces or parameter names: `onMorphoFlashLoan(uint256,bytes)` |
 
-Required pairs live in `deploy/callbacks.py::REQUIRED_CALLBACKS`; today: `MorphoFlashLoanFuse` → `CallbackHandlerMorpho` for `morpho_blue` on `onMorphoFlashLoan(uint256,bytes)`. Step `03b_callback_handlers` writes the entries (`FUSE_MANAGER_ROLE`), skipping any the vault already routes, and `--verify-only` reads them back from vault storage (the contract has no getter). See `strategies/example-wsteth-usdc-loop-base.json`.
+Required pairs live in `deploy/callbacks.py::REQUIRED_CALLBACKS`; today: `MorphoFlashLoanFuse` → `CallbackHandlerMorpho` for `morpho_blue` on `onMorphoFlashLoan(uint256,bytes)`. Step `03b_callback_handlers` writes the entries (`FUSE_MANAGER_ROLE`), skipping any the vault already routes (read from storage; the contract has no getter). `--verify-only` rebuilds the live map from `CallbackHandlerUpdated` since the clone and fails if it is not exactly the declared set: a later update overwrites, a zero handler removes, and an extra, missing, or mismatched entry is named. See `strategies/example-wsteth-usdc-loop-base.json`.
 
 ### `dependency_graph[]`
 

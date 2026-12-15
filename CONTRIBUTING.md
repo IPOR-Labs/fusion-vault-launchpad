@@ -67,3 +67,11 @@ A strategy that declares functional fuses needs `rehearsals/<name>.py` exposing 
 Open an issue with: the command, the strategy JSON (redact addresses if needed), the chain and RPC type (public, private, fork), the full output, and the `.plan.json` / `.run.json` if a deploy was involved. For anything that looks like a security issue in the Fusion contracts themselves, use the disclosure channels listed at [docs.ipor.io](https://docs.ipor.io) rather than a public issue.
 
 A script may also define `prepare(env) -> list[str]` for fork-only third-party state (see `docs/04-deploy.md` §4a); every line it returns is reported as a fork assumption. Keep it idempotent: a re-run against the same fork must not double-seed.
+
+## Contributors
+
+Thank you to the people outside the core team whose work is in this repository.
+
+- [@bauti-defi](https://github.com/bauti-defi): port to `ipor-fusion` 4.4.0, fee-pinned clone (`cloneWithExpectedFees`), per-chain chunk cap for batched transactions, the `UniversalTokenSwapperWithVerificationFuse` encoder, and the verifier rows for the FuseWhitelist, deployer roles and callback handlers (#20, #21, #22, #23, #25, #26, landed in #29).
+
+When a pull request is squash-merged, the merge commit carries a `Co-authored-by` line for each outside author.
